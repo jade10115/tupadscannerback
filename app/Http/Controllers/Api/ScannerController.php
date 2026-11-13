@@ -8,7 +8,8 @@ use App\Models\BarangayOfficialProfile;
 use App\Models\TupadBeneficiaryProfile;
 use Carbon\Carbon;
 use PhpOffice\PhpSpreadsheet\Shared\Date;
-use OpenSpout\Reader\XLSX\Reader; // <-- Added missing import
+use OpenSpout\Reader\XLSX\Reader;
+use OpenSpout\Reader\XLSX\Options;
 
 class ScannerController extends Controller
 {
@@ -193,7 +194,8 @@ class ScannerController extends Controller
                 $lName  = $this->sanitizeString($row[3] ?? '');   // Col D
                 $suffix = $this->sanitizeString($row[4] ?? '');   // Col E
                 $sexRaw = strtoupper($this->sanitizeString($row[16] ?? '')); // Col Q (Sex)
-                $age    = (int) ($row[18] ?? 0);                   // Col S (Age)
+                $ageRaw = $row[18] ?? 0;                           // Col S (Age)
+                $age    = is_numeric($ageRaw) ? (int) $ageRaw : 0;
 
                 if (empty($fName) || empty($lName) || in_array(strtolower($fName), ['first name', 'first_name'])) {
                     continue;
@@ -362,7 +364,19 @@ class ScannerController extends Controller
     {
         $filePath = $file->getRealPath();
 
-        $reader = new Reader();
+        if (class_exists(Options::class)) {
+            $options = new Options();
+            if (property_exists($options, 'SHOULD_PRESERVE_EMPTY_ROWS')) {
+                $options->SHOULD_PRESERVE_EMPTY_ROWS = true;
+            }
+            $reader = new Reader($options);
+        } else {
+            $reader = new Reader();
+            if (method_exists($reader, 'setShouldPreserveEmptyRows')) {
+                $reader->setShouldPreserveEmptyRows(true);
+            }
+        }
+
         $reader->open($filePath);
 
         $sheets = [];
@@ -370,8 +384,9 @@ class ScannerController extends Controller
         foreach ($reader->getSheetIterator() as $sheet) {
             $sheetRows = [];
             foreach ($sheet->getRowIterator() as $row) {
-                // toArray() extracts cell values cleanly and efficiently
-                $sheetRows[] = method_exists($row, 'toArray') ? $row->toArray() : array_map(fn($cell) => $cell->getValue(), $row->getCells());
+                $sheetRows[] = method_exists($row, 'toArray')
+                    ? $row->toArray()
+                    : array_map(fn($cell) => $cell->getValue(), $row->getCells());
             }
             $sheets[] = $sheetRows;
         }
@@ -383,31 +398,49 @@ class ScannerController extends Controller
     }
 
     /**
-     * Safely parse dates from Excel numbers or ambiguous strings
+     * Safely parse dates from OpenSpout DateTime objects, Excel numbers, or strings
      */
-    private function safeParseDate($value): ?string
+  private function safeParseDate($value): ?string
     {
-        if (empty($value) || strtolower(trim((string)$value)) === 'null') {
+        if ($value instanceof \DateTimeInterface) {
+            return $value->format('Y-m-d');
+        }
+
+        if ($value === null || !is_scalar($value)) {
+            return null;
+        }
+
+        $trimmed = trim((string) $value);
+        if ($trimmed === '' || strtolower($trimmed) === 'null') {
             return null;
         }
 
         try {
-            if (is_numeric($value)) {
-                return Date::excelToDateTimeObject($value)->format('Y-m-d');
+            if (is_numeric($trimmed)) {
+                return Date::excelToDateTimeObject((float) $trimmed)->format('Y-m-d');
             }
 
-            return Carbon::parse($value)->format('Y-m-d');
+            return Carbon::parse($trimmed)->format('Y-m-d');
         } catch (\Throwable $e) {
             return null;
         }
     }
 
-    /**
-     * Clean and convert string to clean UTF-8
-     */
     private function sanitizeString($value): string
     {
-        $str = mb_convert_encoding(trim((string)$value), 'UTF-8', 'UTF-8');
+        if ($value === null) {
+            return '';
+        }
+
+        if ($value instanceof \DateTimeInterface) {
+            return $value->format('Y-m-d');
+        }
+
+        if (!is_scalar($value)) {
+            return '';
+        }
+
+        $str = mb_convert_encoding(trim((string) $value), 'UTF-8', 'UTF-8');
         return trim(preg_replace('/\s+/', ' ', $str));
     }
 }
