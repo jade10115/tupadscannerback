@@ -84,5 +84,12 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/{id}/export/gsis', [ProjectExportController::class, 'exportGsis']);
         Route::get('/{id}/export/appraisal', [ProjectExportController::class, 'exportAppraisal']);
         Route::get('/{id}/export/work-program', [ProjectExportController::class, 'exportWorkProgram']);
+        // Document Exports (LOB, COS, GSIS, Appraisal, Work Program, Payroll)
+        Route::get('/{id}/export/lob', [ProjectExportController::class, 'exportLob']);
+        Route::get('/{id}/export/cos', [ProjectExportController::class, 'exportCos']);
+        Route::get('/{id}/export/gsis', [ProjectExportController::class, 'exportGsis']);
+        Route::get('/{id}/export/appraisal', [ProjectExportController::class, 'exportAppraisal']);
+        Route::get('/{id}/export/work-program', [ProjectExportController::class, 'exportWorkProgram']);
+        Route::get('/{id}/export/payroll', [ProjectExportController::class, 'exportPayroll']);
     });
 });

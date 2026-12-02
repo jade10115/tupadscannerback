@@ -21,6 +21,12 @@ class ProjectExportController extends Controller
     /**
      * 1. Export Annex B: LOB.xlsx
      */
+   /**
+     * 1. Export Annex B: LOB.xlsx
+     * - Writes Province & City/Municipality into Column C (C9, C10)
+     * - Updates Row 12 with the Project Name
+     * - Dynamically scales rows so N beneficiaries = N exact rows
+     */
     public function exportLob($id)
     {
         [$project, $beneficiaries] = $this->loadProjectAndBeneficiaries($id);
@@ -30,7 +36,8 @@ class ProjectExportController extends Controller
             $spreadsheet = IOFactory::load($templatePath);
             $sheet = $spreadsheet->getActiveSheet();
 
-            $headerRow = 12;
+            // Locate header row containing "First Name" in Column B (usually row 14)
+            $headerRow = 14;
             for ($r = 1; $r <= 25; $r++) {
                 $val = strtolower(trim((string) $sheet->getCell("B{$r}")->getValue()));
                 if (str_contains($val, 'first name')) {
@@ -39,16 +46,96 @@ class ProjectExportController extends Controller
                 }
             }
 
+            // Fill Province & City/Municipality in Column C (never Column B), and replace IA NAME row
             for ($r = 1; $r < $headerRow; $r++) {
-                $label = strtolower(trim((string) $sheet->getCell("A{$r}")->getValue()));
-                if (str_contains($label, 'province')) {
-                    $sheet->setCellValue("B{$r}", strtoupper($project->province));
-                } elseif (str_contains($label, 'city') || str_contains($label, 'municipality')) {
-                    $sheet->setCellValue("B{$r}", strtoupper($project->location));
+                $labelA = strtolower(trim((string) $sheet->getCell("A{$r}")->getValue()));
+                if (str_contains($labelA, 'province')) {
+                    $sheet->setCellValue("C{$r}", strtoupper($project->province));
+                } elseif (str_contains($labelA, 'city') || str_contains($labelA, 'municipality')) {
+                    $sheet->setCellValue("C{$r}", strtoupper($project->location));
+                } elseif (str_contains($labelA, 'ia name')) {
+                    $sheet->setCellValue("A{$r}", 'PROJECT NAME: ' . strtoupper($project->project_name));
                 }
             }
 
-            $startRow = $headerRow + 1;
+            $startRow   = $headerRow + 1;
+            $highestRow = $sheet->getHighestRow();
+            $neededRows = max(1, $beneficiaries->count());
+
+            // Check if there is a footer/signatory row below the data block
+            $footerRow = null;
+            for ($r = $startRow; $r <= $highestRow; $r++) {
+                for ($c = 1; $c <= 6; $c++) {
+                    $col = Coordinate::stringFromColumnIndex($c);
+                    $val = strtolower(trim((string) $sheet->getCell("{$col}{$r}")->getValue()));
+                    if (str_contains($val, 'prepared by') || str_contains($val, 'certified') || str_contains($val, 'submitted by')) {
+                        $footerRow = $r;
+                        break 2;
+                    }
+                }
+            }
+
+            // Dynamically scale rows so N beneficiaries = N exact rows
+            if ($footerRow !== null) {
+                $spacerRows    = 2;
+                $existingSlots = max(1, ($footerRow - $spacerRows) - $startRow);
+
+                if ($neededRows < $existingSlots) {
+                    $sheet->removeRow($startRow + $neededRows, $existingSlots - $neededRows);
+                } elseif ($neededRows > $existingSlots) {
+                    $sheet->insertNewRowBefore($footerRow - $spacerRows, $neededRows - $existingSlots);
+                }
+            } else {
+                $existingSlots = max(1, $highestRow - $startRow + 1);
+                if ($neededRows < $existingSlots) {
+                    $sheet->removeRow($startRow + $neededRows, $existingSlots - $neededRows);
+                }
+            }
+
+            $templateRowHeight = $sheet->getRowDimension($startRow)->getRowHeight();
+
+            foreach ($beneficiaries as $idx => $b) {
+                $r = $startRow + $idx;
+                if ($r > $startRow) {
+                    $sheet->duplicateStyle($sheet->getStyle("A{$startRow}:AA{$startRow}"), "A{$r}:AA{$r}");
+                    if ($templateRowHeight > 0) {
+                        $sheet->getRowDimension($r)->setRowHeight($templateRowHeight);
+                    }
+                }
+
+                $bDate = $b->birthdate ? Carbon::parse($b->birthdate)->format('Y/m/d') : '';
+
+                $sheet->setCellValue("A{$r}", $idx + 1);
+                $sheet->setCellValue("B{$r}", $b->first_name);
+                $sheet->setCellValue("C{$r}", $b->middle_name);
+                $sheet->setCellValue("D{$r}", $b->last_name);
+                $sheet->setCellValue("E{$r}", $b->extension_name);
+                $sheet->setCellValue("F{$r}", $bDate);
+                $sheet->setCellValue("G{$r}", $b->barangay);
+                $sheet->setCellValue("H{$r}", $b->city_municipality);
+                $sheet->setCellValue("I{$r}", $b->province);
+                $sheet->setCellValue("J{$r}", $b->district);
+                $sheet->setCellValue("K{$r}", $b->id_type);
+                $sheet->setCellValue("L{$r}", $b->id_number);
+                $sheet->setCellValue("M{$r}", $b->contact_number);
+                $sheet->setCellValue("N{$r}", $b->epayment_account);
+                $sheet->setCellValue("O{$r}", $b->beneficiary_type ?: 'TUPAD');
+                $sheet->setCellValue("P{$r}", $b->is_4ps ?: 'NO');
+                $sheet->setCellValue("Q{$r}", $b->exited_4ps ?: 'NO');
+                $sheet->setCellValue("R{$r}", $b->occupation);
+                $sheet->setCellValue("S{$r}", $b->sex);
+                $sheet->setCellValue("T{$r}", $b->civil_status);
+                $sheet->setCellValue("U{$r}", (int) $b->age);
+                $sheet->setCellValue("V{$r}", (float) $b->avg_monthly_income);
+                $sheet->setCellValue("W{$r}", $b->dependent_name);
+                $sheet->setCellValue("X{$r}", $b->interested_wage_employment ?: 'YES');
+                $sheet->setCellValue("Y{$r}", $b->skills_training ?: 'NONE');
+                $sheet->setCellValue("Z{$r}", (float) $b->wage);
+                $sheet->setCellValue("AA{$r}", (float) $b->ppe);
+            }
+
+            $newHighestRow = $sheet->getHighestRow();
+            $sheet->getPageSetup()->setPrintArea("A1:AA{$newHighestRow}");
         } else {
             $spreadsheet = new Spreadsheet();
             $sheet = $spreadsheet->getActiveSheet();
@@ -69,39 +156,39 @@ class ProjectExportController extends Controller
             $sheet->fromArray($headers, null, 'A5');
             $sheet->getStyle('A5:AA5')->getFont()->setBold(true);
             $startRow = 6;
-        }
 
-        foreach ($beneficiaries as $idx => $b) {
-            $r = $startRow + $idx;
-            $bDate = $b->birthdate ? Carbon::parse($b->birthdate)->format('Y/m/d') : '';
+            foreach ($beneficiaries as $idx => $b) {
+                $r = $startRow + $idx;
+                $bDate = $b->birthdate ? Carbon::parse($b->birthdate)->format('Y/m/d') : '';
 
-            $sheet->setCellValue("A{$r}", $idx + 1);
-            $sheet->setCellValue("B{$r}", $b->first_name);
-            $sheet->setCellValue("C{$r}", $b->middle_name);
-            $sheet->setCellValue("D{$r}", $b->last_name);
-            $sheet->setCellValue("E{$r}", $b->extension_name);
-            $sheet->setCellValue("F{$r}", $bDate);
-            $sheet->setCellValue("G{$r}", $b->barangay);
-            $sheet->setCellValue("H{$r}", $b->city_municipality);
-            $sheet->setCellValue("I{$r}", $b->province);
-            $sheet->setCellValue("J{$r}", $b->district);
-            $sheet->setCellValue("K{$r}", $b->id_type);
-            $sheet->setCellValue("L{$r}", $b->id_number);
-            $sheet->setCellValue("M{$r}", $b->contact_number);
-            $sheet->setCellValue("N{$r}", $b->epayment_account);
-            $sheet->setCellValue("O{$r}", $b->beneficiary_type ?: 'TUPAD');
-            $sheet->setCellValue("P{$r}", $b->is_4ps ?: 'NO');
-            $sheet->setCellValue("Q{$r}", $b->exited_4ps ?: 'NO');
-            $sheet->setCellValue("R{$r}", $b->occupation);
-            $sheet->setCellValue("S{$r}", $b->sex);
-            $sheet->setCellValue("T{$r}", $b->civil_status);
-            $sheet->setCellValue("U{$r}", (int) $b->age);
-            $sheet->setCellValue("V{$r}", (float) $b->avg_monthly_income);
-            $sheet->setCellValue("W{$r}", $b->dependent_name);
-            $sheet->setCellValue("X{$r}", $b->interested_wage_employment ?: 'YES');
-            $sheet->setCellValue("Y{$r}", $b->skills_training ?: 'NONE');
-            $sheet->setCellValue("Z{$r}", (float) $b->wage);
-            $sheet->setCellValue("AA{$r}", (float) $b->ppe);
+                $sheet->setCellValue("A{$r}", $idx + 1);
+                $sheet->setCellValue("B{$r}", $b->first_name);
+                $sheet->setCellValue("C{$r}", $b->middle_name);
+                $sheet->setCellValue("D{$r}", $b->last_name);
+                $sheet->setCellValue("E{$r}", $b->extension_name);
+                $sheet->setCellValue("F{$r}", $bDate);
+                $sheet->setCellValue("G{$r}", $b->barangay);
+                $sheet->setCellValue("H{$r}", $b->city_municipality);
+                $sheet->setCellValue("I{$r}", $b->province);
+                $sheet->setCellValue("J{$r}", $b->district);
+                $sheet->setCellValue("K{$r}", $b->id_type);
+                $sheet->setCellValue("L{$r}", $b->id_number);
+                $sheet->setCellValue("M{$r}", $b->contact_number);
+                $sheet->setCellValue("N{$r}", $b->epayment_account);
+                $sheet->setCellValue("O{$r}", $b->beneficiary_type ?: 'TUPAD');
+                $sheet->setCellValue("P{$r}", $b->is_4ps ?: 'NO');
+                $sheet->setCellValue("Q{$r}", $b->exited_4ps ?: 'NO');
+                $sheet->setCellValue("R{$r}", $b->occupation);
+                $sheet->setCellValue("S{$r}", $b->sex);
+                $sheet->setCellValue("T{$r}", $b->civil_status);
+                $sheet->setCellValue("U{$r}", (int) $b->age);
+                $sheet->setCellValue("V{$r}", (float) $b->avg_monthly_income);
+                $sheet->setCellValue("W{$r}", $b->dependent_name);
+                $sheet->setCellValue("X{$r}", $b->interested_wage_employment ?: 'YES');
+                $sheet->setCellValue("Y{$r}", $b->skills_training ?: 'NONE');
+                $sheet->setCellValue("Z{$r}", (float) $b->wage);
+                $sheet->setCellValue("AA{$r}", (float) $b->ppe);
+            }
         }
 
         $filename = 'LOB_' . $this->slugName($project->project_name) . '.xlsx';
@@ -109,7 +196,9 @@ class ProjectExportController extends Controller
     }
 
     /**
-     * 2. Export Annex A: GSIS.xlsx (with editable signatories)
+     * 2. Export Annex A: GSIS.xlsx
+     * - Dynamically scales rows so N beneficiaries = N exact rows (e.g., 10 beneficiaries = 10 rows)
+     * - Pulls the Signatories block directly underneath the last beneficiary row
      */
     public function exportGsis($id)
     {
@@ -134,6 +223,80 @@ class ProjectExportController extends Controller
             }
 
             $startRow = $headerRow + 1;
+
+            // Locate the "Prepared By:" signatory footer row
+            $highestRow = $sheet->getHighestRow();
+            $footerRow  = null;
+            for ($r = $startRow; $r <= $highestRow; $r++) {
+                for ($c = 1; $c <= 6; $c++) {
+                    $col = Coordinate::stringFromColumnIndex($c);
+                    $val = strtolower(trim((string) $sheet->getCell("{$col}{$r}")->getValue()));
+                    if (str_contains($val, 'prepared by')) {
+                        $footerRow = $r;
+                        break 2;
+                    }
+                }
+            }
+
+            $neededRows = max(1, $beneficiaries->count());
+
+            // Dynamically trim or expand rows between $startRow and $footerRow (leaving 2 blank spacer rows)
+            if ($footerRow !== null) {
+                $spacerRows    = 2;
+                $existingSlots = max(1, ($footerRow - $spacerRows) - $startRow);
+
+                if ($neededRows < $existingSlots) {
+                    $removeCount = $existingSlots - $neededRows;
+                    $sheet->removeRow($startRow + $neededRows, $removeCount);
+                    $footerRow -= $removeCount;
+                } elseif ($neededRows > $existingSlots) {
+                    $extra = $neededRows - $existingSlots;
+                    $sheet->insertNewRowBefore($footerRow - $spacerRows, $extra);
+                    $footerRow += $extra;
+                }
+            }
+
+            $templateRowHeight = $sheet->getRowDimension($startRow)->getRowHeight();
+
+            foreach ($beneficiaries as $idx => $b) {
+                $r = $startRow + $idx;
+                if ($r > $startRow) {
+                    $sheet->duplicateStyle($sheet->getStyle("A{$startRow}:M{$startRow}"), "A{$r}:M{$r}");
+                    if ($templateRowHeight > 0) {
+                        $sheet->getRowDimension($r)->setRowHeight($templateRowHeight);
+                    }
+                }
+
+                $bDate = $b->birthdate ? Carbon::parse($b->birthdate)->format('Y/m/d') : '';
+
+                $sheet->setCellValue("A{$r}", $idx + 1);
+                $sheet->setCellValue("B{$r}", $b->first_name);
+                $sheet->setCellValue("C{$r}", $b->middle_name);
+                $sheet->setCellValue("D{$r}", $b->last_name);
+                $sheet->setCellValue("E{$r}", $b->extension_name);
+                $sheet->setCellValue("F{$r}", $bDate);
+                $sheet->setCellValue("G{$r}", (int) $b->age);
+                $sheet->setCellValue("H{$r}", $b->barangay);
+                $sheet->setCellValue("I{$r}", $b->city_municipality);
+                $sheet->setCellValue("J{$r}", $b->province);
+                $sheet->setCellValue("K{$r}", $b->district);
+                $sheet->setCellValue("L{$r}", $b->dependent_name);
+                $sheet->setCellValue("M{$r}", 'UNEMPLOYED/SELF-EMPLOYED WORKERS');
+            }
+
+            // Apply Editable GSIS Signatories
+            $sig = $this->getProjectSignatories($project)['gsis'];
+            $newHighestRow = $sheet->getHighestRow();
+            $sigSearchStart = $footerRow !== null ? max(1, $footerRow - 2) : max(1, $newHighestRow - 30);
+            $this->replaceExcelSignatories($sheet, $sigSearchStart, $newHighestRow, [
+                'leah a. bidua'            => strtoupper($sig['prepared_name']),
+                'leo iii'                  => $sig['prepared_desig'],
+                'shirley ann b. nebrija'   => strtoupper($sig['submitted_name']),
+                'sr. leo/nlfo - caretaker' => $sig['submitted_desig'],
+            ]);
+
+            // Update print area so it doesn't print 30 blank pages
+            $sheet->getPageSetup()->setPrintArea("A1:M{$newHighestRow}");
         } else {
             $spreadsheet = new Spreadsheet();
             $sheet = $spreadsheet->getActiveSheet();
@@ -152,43 +315,35 @@ class ProjectExportController extends Controller
             $sheet->fromArray($headers, null, 'A6');
             $sheet->getStyle('A6:M6')->getFont()->setBold(true);
             $startRow = 7;
+
+            foreach ($beneficiaries as $idx => $b) {
+                $r = $startRow + $idx;
+                $bDate = $b->birthdate ? Carbon::parse($b->birthdate)->format('Y/m/d') : '';
+
+                $sheet->setCellValue("A{$r}", $idx + 1);
+                $sheet->setCellValue("B{$r}", $b->first_name);
+                $sheet->setCellValue("C{$r}", $b->middle_name);
+                $sheet->setCellValue("D{$r}", $b->last_name);
+                $sheet->setCellValue("E{$r}", $b->extension_name);
+                $sheet->setCellValue("F{$r}", $bDate);
+                $sheet->setCellValue("G{$r}", (int) $b->age);
+                $sheet->setCellValue("H{$r}", $b->barangay);
+                $sheet->setCellValue("I{$r}", $b->city_municipality);
+                $sheet->setCellValue("J{$r}", $b->province);
+                $sheet->setCellValue("K{$r}", $b->district);
+                $sheet->setCellValue("L{$r}", $b->dependent_name);
+                $sheet->setCellValue("M{$r}", 'UNEMPLOYED/SELF-EMPLOYED WORKERS');
+            }
         }
-
-        foreach ($beneficiaries as $idx => $b) {
-            $r = $startRow + $idx;
-            $bDate = $b->birthdate ? Carbon::parse($b->birthdate)->format('Y/m/d') : '';
-
-            $sheet->setCellValue("A{$r}", $idx + 1);
-            $sheet->setCellValue("B{$r}", $b->first_name);
-            $sheet->setCellValue("C{$r}", $b->middle_name);
-            $sheet->setCellValue("D{$r}", $b->last_name);
-            $sheet->setCellValue("E{$r}", $b->extension_name);
-            $sheet->setCellValue("F{$r}", $bDate);
-            $sheet->setCellValue("G{$r}", (int) $b->age);
-            $sheet->setCellValue("H{$r}", $b->barangay);
-            $sheet->setCellValue("I{$r}", $b->city_municipality);
-            $sheet->setCellValue("J{$r}", $b->province);
-            $sheet->setCellValue("K{$r}", $b->district);
-            $sheet->setCellValue("L{$r}", $b->dependent_name);
-            $sheet->setCellValue("M{$r}", 'UNEMPLOYED/SELF-EMPLOYED WORKERS');
-        }
-
-        // Apply Editable GSIS Signatories
-        $sig = $this->getProjectSignatories($project)['gsis'];
-        $highestRow = $sheet->getHighestRow();
-        $this->replaceExcelSignatories($sheet, max(1, $highestRow - 30), $highestRow, [
-            'leah a. bidua'            => strtoupper($sig['prepared_name']),
-            'leo iii'                  => $sig['prepared_desig'],
-            'shirley ann b. nebrija'   => strtoupper($sig['submitted_name']),
-            'sr. leo/nlfo - caretaker' => $sig['submitted_desig'],
-        ]);
 
         $filename = 'GSIS_' . $this->slugName($project->project_name) . '.xlsx';
         return $this->downloadSpreadsheet($spreadsheet, $filename);
     }
 
     /**
-     * 3. Export TUPAD Work Program (workprogram.xlsx with editable signatories)
+     * 3. Export TUPAD Work Program (workprogram.xlsx)
+     * - Dynamically scales rows so N barangays = N exact rows (e.g., 2 barangays = 2 rows)
+     * - Pulls the TOTAL row and Signatories directly underneath the last barangay row
      */
     public function exportWorkProgram($id)
     {
@@ -287,22 +442,65 @@ class ProjectExportController extends Controller
                 }
             }
 
-            $dataRows = [];
-            $curr = $startRow;
-            while ($curr < $totalRow) {
-                $dataRows[] = $curr;
-                $brgyCol = $colMap['brgy'] ?? 'A';
-                $bounds  = $this->getMergeBounds($sheet, "{$brgyCol}{$curr}");
-                $curr    = max($curr + 1, $bounds['r2'] + 1);
+            // Capture horizontal merge patterns on $startRow and safely unmerge vertical spans in the data block
+            $rowHorizontalMerges = [];
+            $verticalActivityMerge = null;
+            foreach (array_keys($sheet->getMergeCells()) as $range) {
+                if (!str_contains($range, ':')) {
+                    continue;
+                }
+                [$mStart, $mEnd] = explode(':', $range);
+                $s = Coordinate::coordinateFromString($mStart);
+                $e = Coordinate::coordinateFromString($mEnd);
+                $r1 = (int) $s[1];
+                $r2 = (int) $e[1];
+
+                if ($r1 === $startRow && $r2 === $startRow) {
+                    $rowHorizontalMerges[] = [$s[0], $e[0]];
+                } elseif ($r1 >= $startRow && $r1 < $totalRow && $r2 > $r1) {
+                    // Unmerge vertical spans (like Activities column) before removing/inserting rows
+                    $sheet->unmergeCells($range);
+                    if ($r1 === $startRow) {
+                        $verticalActivityMerge = [$s[0], $e[0]];
+                    }
+                }
+            }
+
+            // Scale data rows so N barangays = N exact rows
+            $existingSlots = max(1, $totalRow - $startRow);
+            $neededRows    = max(1, count($rowsData));
+
+            if ($neededRows < $existingSlots) {
+                $removeCount = $existingSlots - $neededRows;
+                $sheet->removeRow($startRow + $neededRows, $removeCount);
+                $totalRow -= $removeCount;
+            } elseif ($neededRows > $existingSlots) {
+                $extra = $neededRows - $existingSlots;
+                $sheet->insertNewRowBefore($totalRow, $extra);
+                $totalRow += $extra;
+            }
+
+            $templateRowHeight = $sheet->getRowDimension($startRow)->getRowHeight();
+            if ($templateRowHeight <= 0) {
+                $templateRowHeight = 24;
             }
 
             $usedRows = [];
             foreach ($rowsData as $idx => $item) {
-                if (!isset($dataRows[$idx])) {
-                    break;
-                }
-                $r = $dataRows[$idx];
+                $r = $startRow + $idx;
                 $usedRows[] = $r;
+
+                $sheet->getRowDimension($r)->setRowHeight($templateRowHeight);
+
+                if ($r > $startRow) {
+                    $sheet->duplicateStyle($sheet->getStyle("A{$startRow}:AC{$startRow}"), "A{$r}:AC{$r}");
+                    foreach ($rowHorizontalMerges as [$cStart, $cEnd]) {
+                        $mergeRange = "{$cStart}{$r}:{$cEnd}{$r}";
+                        if (!isset($sheet->getMergeCells()[$mergeRange])) {
+                            $sheet->mergeCells($mergeRange);
+                        }
+                    }
+                }
 
                 $this->writeToTopLeft($sheet, $colMap['brgy'] ?? 'A', $r, $item['barangay'], 'text');
                 $this->writeToTopLeft($sheet, $colMap['municipality'] ?? 'C', $r, $item['city_municipality'], 'text');
@@ -310,7 +508,10 @@ class ProjectExportController extends Controller
                 $this->writeToTopLeft($sheet, $colMap['district'] ?? 'G', $r, $item['district'], 'text');
                 $this->writeToTopLeft($sheet, $colMap['beneficiaries'] ?? 'I', $r, (int) $item['beneficiaries'], 'int');
                 $this->writeToTopLeft($sheet, $colMap['days'] ?? 'K', $r, (int) $project->days, 'int');
-                $this->writeToTopLeft($sheet, $colMap['activities'] ?? 'L', $r, $projectNameText, 'text');
+
+                if (!$verticalActivityMerge || $idx === 0) {
+                    $this->writeToTopLeft($sheet, $colMap['activities'] ?? 'L', $r, $projectNameText, 'text');
+                }
 
                 $qCol = ($project->quarter === 'Q3') ? ($colMap['q3'] ?? 'N') : ($colMap['q4'] ?? 'O');
                 $this->writeToTopLeft($sheet, $qCol, $r, '/', 'text');
@@ -330,6 +531,13 @@ class ProjectExportController extends Controller
                 $reqCell = $this->writeToTopLeft($sheet, $reqCol, $r, "={$wCell}+{$pCell}+{$gCell}+{$aCell}", 'money');
                 $eqCell  = $this->writeToTopLeft($sheet, $eqCol, $r, "={$reqCell}*{$acpDecimal}", 'money');
                 $this->writeToTopLeft($sheet, $totCol, $r, "={$reqCell}+{$eqCell}", 'money');
+            }
+
+            // Re-merge the vertical Activities cell cleanly across the exact used rows
+            if ($verticalActivityMerge && count($usedRows) > 0) {
+                $firstR = $usedRows[0];
+                $lastR  = $usedRows[count($usedRows) - 1];
+                $sheet->mergeCells("{$verticalActivityMerge[0]}{$firstR}:{$verticalActivityMerge[1]}{$lastR}");
             }
 
             if (count($usedRows) > 0) {
@@ -528,9 +736,220 @@ class ProjectExportController extends Controller
         return response()->download($outPath, $filename)->deleteFileAfterSend(true);
     }
 
+    /**
+     * 6. Export TUPAD Payroll (payroll.xlsx)
+     * - Dynamically updates Field Office, Address, Province, Division & Period of Coverage headers
+     * - Dynamically scales rows so N beneficiaries = N exact rows
+     */
+    public function exportPayroll($id)
+    {
+        [$project, $beneficiaries] = $this->loadProjectAndBeneficiaries($id);
+        $templatePath = $this->resolveTemplate('payroll.xlsx');
+
+        $division   = strtoupper(trim($project->division ?: 'NLFO'));
+        $province   = strtoupper(trim($project->province ?: 'LEYTE'));
+        $period     = trim((string) ($project->period_coverage ?? '')) ?: '______________________';
+        $office     = $this->getDivisionOfficeMeta($division);
+        $agencyText = 'DOLE-' . $division;
+
+        if ($templatePath) {
+            $spreadsheet = IOFactory::load($templatePath);
+            $sheet = $spreadsheet->getActiveSheet();
+
+            // Dynamically replace Field Office, Address, Province & Period of Coverage in header rows (1–12)
+            for ($r = 1; $r <= 12; $r++) {
+                for ($c = 1; $c <= 16; $c++) {
+                    $col = Coordinate::stringFromColumnIndex($c);
+                    $val = trim((string) $sheet->getCell("{$col}{$r}")->getValue());
+                    if ($val === '') {
+                        continue;
+                    }
+                    $norm = strtolower(preg_replace('/\s+/', ' ', $val));
+
+                    if (str_contains($norm, 'north leyte field office') && str_contains($norm, 'employer')) {
+                        $sheet->setCellValue(
+                            "{$col}{$r}",
+                            "{$office['name']} ({$office['short_address']}), (Employer) - Tulong Panghanap Buhay Para Sa Ating mga Displaced/Disadvantage Workers (TUPAD)"
+                        );
+                    } elseif (str_contains($norm, 'north leyte field office')) {
+                        $sheet->setCellValue("{$col}{$r}", $office['name']);
+                    } elseif (str_contains($norm, 'leyte academic center')) {
+                        $sheet->setCellValue("{$col}{$r}", $office['address_line1']);
+                    } elseif (str_contains($norm, 'pawing, palo, leyte')) {
+                        $sheet->setCellValue("{$col}{$r}", $office['address_line2']);
+                    } elseif (str_contains($norm, 'full compensation for our services')) {
+                        $sheet->setCellValue(
+                            "{$col}{$r}",
+                            "We hereby acknowledge to have received from {$agencyText}, {$province} the sum opposite our respective names as full compensation for our services for the period {$period}."
+                        );
+                    }
+                }
+            }
+
+            // Locate start data row (row right after "NAME OF EMPLOYEE" header, usually row 13)
+            $startRow = 13;
+            for ($r = 1; $r <= 25; $r++) {
+                $val = strtolower(trim((string) $sheet->getCell("C{$r}")->getValue()));
+                if (str_contains($val, 'name of employee')) {
+                    $bounds = $this->getMergeBounds($sheet, "C{$r}");
+                    $startRow = $bounds['r2'] + 1;
+                    break;
+                }
+            }
+
+            // Locate TOTAL row (usually row 63 in a 50-row template)
+            $totalRow = $startRow + 50;
+            for ($r = $startRow; $r <= $startRow + 200; $r++) {
+                $val = strtolower(trim((string) $sheet->getCell("C{$r}")->getValue()));
+                if ($val === 'total') {
+                    $totalRow = $r;
+                    break;
+                }
+            }
+
+            $existingSlots = max(1, $totalRow - $startRow);
+            $neededRows    = max(1, $beneficiaries->count());
+
+            // Adjust row count so N beneficiaries = N exact rows
+            if ($neededRows > $existingSlots) {
+                $extra = $neededRows - $existingSlots;
+                $sheet->insertNewRowBefore($totalRow, $extra);
+                $totalRow += $extra;
+            } elseif ($neededRows < $existingSlots) {
+                $removeCount = $existingSlots - $neededRows;
+                $sheet->removeRow($startRow + $neededRows, $removeCount);
+                $totalRow -= $removeCount;
+            }
+
+            $templateRowHeight = $sheet->getRowDimension($startRow)->getRowHeight();
+            if ($templateRowHeight <= 0) {
+                $templateRowHeight = 32;
+            }
+
+            foreach ($beneficiaries as $idx => $b) {
+                $r = $startRow + $idx;
+                $sheet->getRowDimension($r)->setRowHeight($templateRowHeight);
+
+                if ($r > $startRow) {
+                    $sheet->duplicateStyle($sheet->getStyle("B{$startRow}:O{$startRow}"), "B{$r}:O{$r}");
+                }
+
+                $fullName = trim("{$b->first_name} {$b->middle_name} {$b->last_name} {$b->extension_name}");
+
+                $sheet->setCellValue("B{$r}", $idx + 1);
+                $sheet->setCellValue("C{$r}", $fullName);
+                $sheet->setCellValue("D{$r}", (string) ($b->contact_number ?? ''));
+                $sheet->setCellValue("E{$r}", $agencyText);
+                $sheet->setCellValue("F{$r}", (float) $project->daily_wage);
+                $sheet->setCellValue("G{$r}", (int) $project->days);
+                $sheet->setCellValue("I{$r}", "=F{$r}*G{$r}");
+                $sheet->setCellValue("J{$r}", '');
+                $sheet->setCellValue("K{$r}", '');
+                $sheet->setCellValue("L{$r}", 0);
+                $sheet->setCellValue("M{$r}", "=I{$r}-L{$r}");
+                $sheet->setCellValue("O{$r}", '');
+            }
+
+            $lastDataRow = $startRow + $neededRows - 1;
+
+            // Update TOTAL row formulas
+            $sheet->setCellValue("I{$totalRow}", "=SUM(I{$startRow}:I{$lastDataRow})");
+            $sheet->setCellValue("L{$totalRow}", "=SUM(L{$startRow}:L{$lastDataRow})");
+            $sheet->setCellValue("M{$totalRow}", "=SUM(M{$startRow}:M{$lastDataRow})");
+
+            // Apply Editable Payroll Signatories & Division tag below the TOTAL row
+            $sig = $this->getProjectSignatories($project)['payroll'];
+            $this->replaceExcelSignatories($sheet, $totalRow + 1, $totalRow + 30, [
+                '(nlfo)'                    => "({$division})",
+                'emmanuel y. de la cruz'    => strtoupper($sig['certified_name']),
+                'chief leo/head'            => $sig['certified_desig'],
+                'atty. dax b. villaruel'    => strtoupper($sig['approved_name']),
+                'regional director'         => $sig['approved_desig'],
+                'wayne luisito c. velasco'  => strtoupper($sig['cashier_name']),
+                'leo iii/cashier designate' => $sig['cashier_desig'],
+            ]);
+        } else {
+            $spreadsheet = new Spreadsheet();
+            $sheet = $spreadsheet->getActiveSheet();
+            $sheet->setTitle('Payroll');
+            $sheet->setCellValue('A1', $office['name'] . ' - TUPAD Payroll (' . $period . ')');
+            $sheet->fromArray(['No.', 'Name of Employee', 'Contact Number', 'LGU/Agency', 'Rate/Day', 'Days', 'Gross Pay', 'Net Pay'], null, 'A3');
+            foreach ($beneficiaries as $idx => $b) {
+                $r = 4 + $idx;
+                $fullName = trim("{$b->first_name} {$b->middle_name} {$b->last_name} {$b->extension_name}");
+                $sheet->setCellValue("A{$r}", $idx + 1);
+                $sheet->setCellValue("B{$r}", $fullName);
+                $sheet->setCellValue("C{$r}", $b->contact_number);
+                $sheet->setCellValue("D{$r}", $agencyText);
+                $sheet->setCellValue("E{$r}", (float) $project->daily_wage);
+                $sheet->setCellValue("F{$r}", (int) $project->days);
+                $sheet->setCellValue("G{$r}", "=E{$r}*F{$r}");
+                $sheet->setCellValue("H{$r}", "=G{$r}");
+            }
+        }
+
+        $filename = 'Payroll_' . $this->slugName($project->project_name) . '.xlsx';
+        return $this->downloadSpreadsheet($spreadsheet, $filename);
+    }
+
     // =========================================================================
     // HELPERS FOR SIGNATORIES, TEMPLATES, MERGE RESOLUTION & DOCX XML
     // =========================================================================
+
+    private function getDivisionOfficeMeta(string $division): array
+    {
+        $map = [
+            'NLFO' => [
+                'name'          => 'North Leyte Field Office',
+                'address_line1' => '1st Floor, Leyte Academic Center',
+                'address_line2' => 'Pawing, Palo, Leyte',
+                'short_address' => 'Pawing, Palo, Leyte',
+            ],
+            'WLFO' => [
+                'name'          => 'Western Leyte Field Office',
+                'address_line1' => 'DOLE Western Leyte Field Office',
+                'address_line2' => 'Ormoc City, Leyte',
+                'short_address' => 'Ormoc City, Leyte',
+            ],
+            'SLFO' => [
+                'name'          => 'Southern Leyte Field Office',
+                'address_line1' => 'DOLE Southern Leyte Field Office',
+                'address_line2' => 'Maasin City, Southern Leyte',
+                'short_address' => 'Maasin City, Southern Leyte',
+            ],
+            'SFO' => [
+                'name'          => 'Samar Field Office',
+                'address_line1' => 'DOLE Samar Field Office',
+                'address_line2' => 'Catbalogan City, Samar',
+                'short_address' => 'Catbalogan City, Samar',
+            ],
+            'ESFO' => [
+                'name'          => 'Eastern Samar Field Office',
+                'address_line1' => 'DOLE Eastern Samar Field Office',
+                'address_line2' => 'Borongan City, Eastern Samar',
+                'short_address' => 'Borongan City, Eastern Samar',
+            ],
+            'NSFO' => [
+                'name'          => 'Northern Samar Field Office',
+                'address_line1' => 'DOLE Northern Samar Field Office',
+                'address_line2' => 'Catarman, Northern Samar',
+                'short_address' => 'Catarman, Northern Samar',
+            ],
+            'REGION' => [
+                'name'          => 'Regional Office No. VIII',
+                'address_line1' => 'DOLE Compound, Trece Martires St.',
+                'address_line2' => 'Tacloban City, Leyte',
+                'short_address' => 'Tacloban City, Leyte',
+            ],
+        ];
+
+        return $map[strtoupper($division)] ?? [
+            'name'          => "DOLE {$division} Field Office",
+            'address_line1' => 'Department of Labor and Employment',
+            'address_line2' => 'Region VIII, Eastern Visayas',
+            'short_address' => 'Region VIII',
+        ];
+    }
 
     private function getProjectSignatories(object $project): array
     {
@@ -567,6 +986,14 @@ class ProjectExportController extends Controller
                 'certified_name'  => 'SHIRLEY ANN B. NEBRIJA',
                 'certified_desig' => 'Sr. LEO/NLFO Caretaker',
             ],
+            'payroll' => [
+                'certified_name'  => 'EMMANUEL Y. DE LA CRUZ, PME - MME',
+                'certified_desig' => 'CHIEF LEO/Head - NLFO',
+                'approved_name'   => 'ATTY. DAX B. VILLARUEL',
+                'approved_desig'  => 'Regional Director',
+                'cashier_name'    => 'WAYNE LUISITO C. VELASCO',
+                'cashier_desig'   => 'LEO III/Cashier Designate',
+            ],
         ];
 
         $saved = is_string($project->signatories ?? null)
@@ -578,6 +1005,7 @@ class ProjectExportController extends Controller
             'gsis'         => array_merge($defaults['gsis'], $saved['gsis'] ?? []),
             'cos'          => array_merge($defaults['cos'], $saved['cos'] ?? []),
             'work_program' => array_merge($defaults['work_program'], $saved['work_program'] ?? []),
+            'payroll'      => array_merge($defaults['payroll'], $saved['payroll'] ?? []),
         ];
     }
 
@@ -747,6 +1175,7 @@ class ProjectExportController extends Controller
         $candidates = [
             storage_path("app/templates/{$filename}"),
             base_path("src/assets/docs/{$filename}"),
+            "D:\\Web Dev\\tupad-system\\src\\assets\\docs\\{$filename}",
             "D:\\tupad-system\\src\\assets\\docs\\{$filename}",
             public_path("docs/{$filename}"),
         ];

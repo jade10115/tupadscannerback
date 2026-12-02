@@ -3,6 +3,8 @@
 namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
+use App\Models\BarangayOfficialProfile;
+use App\Models\TupadBeneficiaryProfile;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -274,15 +276,40 @@ class TupadProjectController extends Controller
         ]);
     }
 
+    public function bulkDestroyBeneficiaries(Request $request, $projectId)
+    {
+        $validated = $request->validate([
+            'ids'   => 'required|array|min:1',
+            'ids.*' => 'integer',
+        ]);
+
+        $deleted = DB::table('project_beneficiaries')
+            ->where('tupad_project_id', $projectId)
+            ->whereIn('id', $validated['ids'])
+            ->delete();
+
+        return response()->json([
+            'success' => true,
+            'deleted' => $deleted,
+            'message' => "Removed {$deleted} flagged beneficiary record(s).",
+        ]);
+    }
+
+    /**
+     * Import LOB Excel (.xlsx / .xls) AND run fast 1-Year TUPAD + Barangay Officials check immediately
+     */
     public function importLob(Request $request, $projectId)
     {
+        set_time_limit(300);
+        ini_set('memory_limit', '384M');
+
         $project = DB::table('tupad_projects')->where('id', $projectId)->first();
         if (!$project) {
             return response()->json(['message' => 'Project not found.'], 404);
         }
 
         $request->validate([
-            'lob_file' => 'required|file|mimes:xlsx,xls|max:10240',
+            'lob_file' => 'required|file|mimes:xlsx,xls|max:15360',
         ]);
 
         $file = $request->file('lob_file');
@@ -401,17 +428,31 @@ class TupadProjectController extends Controller
             DB::table('project_beneficiaries')->insert($chunk);
         }
 
+        $allBeneficiaries = DB::table('project_beneficiaries')
+            ->where('tupad_project_id', $projectId)
+            ->orderBy('barangay')
+            ->orderBy('last_name')
+            ->get();
+
+        $eligibilityReport = $this->evaluateBeneficiariesEligibility($project, $allBeneficiaries);
+
         return response()->json([
-            'success'       => true,
-            'imported'      => count($toInsert),
-            'skipped_dupes' => $skippedDupes,
-            'skipped_limit' => $skippedLimit,
-            'message'       => 'Imported ' . count($toInsert) . ' beneficiaries from LOB Excel.',
+            'success'            => true,
+            'imported'           => count($toInsert),
+            'skipped_dupes'      => $skippedDupes,
+            'skipped_limit'      => $skippedLimit,
+            'eligibility_report' => $eligibilityReport,
+            'message'            => 'Imported ' . count($toInsert) . ' beneficiaries from LOB Excel.',
         ]);
     }
 
+    /**
+     * Manual Eligibility Check button endpoint
+     */
     public function checkEligibility(Request $request, $projectId)
     {
+        set_time_limit(300);
+
         $project = DB::table('tupad_projects')->where('id', $projectId)->first();
         if (!$project) {
             return response()->json(['message' => 'Project not found.'], 404);
@@ -423,145 +464,302 @@ class TupadProjectController extends Controller
             ->orderBy('last_name')
             ->get();
 
+        $report = $this->evaluateBeneficiariesEligibility($project, $beneficiaries);
+        return response()->json($report);
+    }
+
+    /**
+     * Fast Eligibility Engine:
+     * 1. 1-Year TUPAD Availment (Master DB + Other Projects)
+     * 2. Barangay Officials: uses ONLY first_name, middle_name, last_name, and LGU
+     *    - HARD MATCH: First + Middle + Last + LGU match
+     *    - SOFT MATCH: First + Last + LGU match (when middle name is missing)
+     */
+    private function evaluateBeneficiariesEligibility(object $project, $beneficiaries): array
+    {
+        $now = Carbon::now();
+        $oneYearCutoffDate = $now->copy()->subDays(365)->format('Y-m-d');
+        $oneYearCutoffTs   = $now->copy()->subDays(365)->format('Y-m-d H:i:s');
+
         if ($beneficiaries->isEmpty()) {
-            return response()->json([
-                'total_checked' => 0,
-                'flagged_count' => 0,
-                'clean_count'   => 0,
-                'tupad_dupes'   => [],
-                'officials'     => [],
-                'flagged_map'   => (object) [],
-            ]);
+            return [
+                'total_checked'  => 0,
+                'flagged_count'  => 0,
+                'clean_count'    => 0,
+                'reference_date' => $now->format('Y-m-d'),
+                'cutoff_date'    => $oneYearCutoffDate,
+                'tupad_dupes'    => [],
+                'officials'      => [],
+                'flagged_map'    => (object) [],
+            ];
         }
 
-        $cutoffDate = Carbon::now()->subYear()->toDateString();
+        $lastNames = $beneficiaries
+            ->map(fn ($b) => $this->normName($b->last_name ?? ''))
+            ->filter(fn ($l) => $l !== '')
+            ->unique()
+            ->values()
+            ->all();
 
+        $tupadLookup = [];
+
+        // 1A. Check TUPAD Master Table
         $tupadTable = null;
-        if (class_exists(\App\Models\TupadBeneficiary::class)) {
-            $tupadTable = (new \App\Models\TupadBeneficiary())->getTable();
-        } else {
-            foreach (['tupad_beneficiaries', 'beneficiaries', 'tupad_records'] as $candidate) {
-                if (Schema::hasTable($candidate)) {
-                    $tupadTable = $candidate;
+        foreach (['tupad_beneficiaries_prorfile', 'tupad_beneficiary_profiles', 'tupad_beneficiaries'] as $cand) {
+            if (Schema::hasTable($cand)) {
+                $tupadTable = $cand;
+                break;
+            }
+        }
+        if (!$tupadTable && class_exists(TupadBeneficiaryProfile::class)) {
+            $t = (new TupadBeneficiaryProfile())->getTable();
+            if (Schema::hasTable($t)) {
+                $tupadTable = $t;
+            }
+        }
+
+        if ($tupadTable && !empty($lastNames)) {
+            $extCol  = Schema::hasColumn($tupadTable, 'ext_name') ? 'ext_name'
+                : (Schema::hasColumn($tupadTable, 'extension_name') ? 'extension_name'
+                : (Schema::hasColumn($tupadTable, 'suffix') ? 'suffix' : null));
+            $bdayCol = Schema::hasColumn($tupadTable, 'birth_date') ? 'birth_date'
+                : (Schema::hasColumn($tupadTable, 'birthdate') ? 'birthdate' : null);
+
+            $hasCreatedAt = Schema::hasColumn($tupadTable, 'created_at');
+            $hasStartDate = Schema::hasColumn($tupadTable, 'start_date');
+
+            $cols = ['first_name', 'middle_name', 'last_name'];
+            if ($extCol) $cols[] = "{$extCol} as ext_val";
+            if ($bdayCol) $cols[] = "{$bdayCol} as bday_val";
+            if ($hasCreatedAt) $cols[] = 'created_at';
+            if ($hasStartDate) $cols[] = 'start_date';
+
+            foreach (array_chunk($lastNames, 300) as $chunk) {
+                $placeholders = implode(',', array_fill(0, count($chunk), '?'));
+                $query = DB::table($tupadTable)
+                    ->select($cols)
+                    ->whereRaw("LOWER(TRIM(last_name)) IN ({$placeholders})", $chunk);
+
+                if ($hasCreatedAt && $hasStartDate) {
+                    $query->where(function ($q) use ($oneYearCutoffTs, $oneYearCutoffDate) {
+                        $q->where('created_at', '>=', $oneYearCutoffTs)
+                          ->orWhere('start_date', '>=', $oneYearCutoffDate);
+                    });
+                } elseif ($hasCreatedAt) {
+                    $query->where('created_at', '>=', $oneYearCutoffTs);
+                } elseif ($hasStartDate) {
+                    $query->where('start_date', '>=', $oneYearCutoffDate);
+                }
+
+                foreach ($query->get() as $t) {
+                    $f = $this->normName($t->first_name ?? '');
+                    $l = $this->normName($t->last_name ?? '');
+                    if ($f !== '' && $l !== '') {
+                        $refDate = $t->start_date ?? ($t->created_at ?? null);
+                        $tupadLookup["{$f}|{$l}"][] = [
+                            'm'      => $this->normName($t->middle_name ?? ''),
+                            'ext'    => $this->normName($t->ext_val ?? ''),
+                            'bday'   => $this->normDate($t->bday_val ?? null),
+                            'date'   => $this->normDate($refDate),
+                            'source' => 'TUPAD Master DB',
+                        ];
+                    }
+                }
+            }
+        }
+
+        // 1B. Cross-check OTHER TUPAD Projects in project_beneficiaries
+        if (!empty($lastNames)) {
+            foreach (array_chunk($lastNames, 300) as $chunk) {
+                $placeholders = implode(',', array_fill(0, count($chunk), '?'));
+                $otherProjRows = DB::table('project_beneficiaries as pb')
+                    ->join('tupad_projects as tp', 'tp.id', '=', 'pb.tupad_project_id')
+                    ->select(
+                        'pb.first_name',
+                        'pb.middle_name',
+                        'pb.last_name',
+                        'pb.extension_name',
+                        'pb.birthdate',
+                        'pb.created_at',
+                        'tp.project_name'
+                    )
+                    ->where('pb.tupad_project_id', '!=', $project->id)
+                    ->where('pb.created_at', '>=', $oneYearCutoffTs)
+                    ->whereRaw("LOWER(TRIM(pb.last_name)) IN ({$placeholders})", $chunk)
+                    ->get();
+
+                foreach ($otherProjRows as $row) {
+                    $f = $this->normName($row->first_name ?? '');
+                    $l = $this->normName($row->last_name ?? '');
+                    if ($f !== '' && $l !== '') {
+                        $tupadLookup["{$f}|{$l}"][] = [
+                            'm'      => $this->normName($row->middle_name ?? ''),
+                            'ext'    => $this->normName($row->extension_name ?? ''),
+                            'bday'   => $this->normDate($row->birthdate ?? null),
+                            'date'   => $this->normDate($row->created_at ?? null),
+                            'source' => "Project: {$row->project_name}",
+                        ];
+                    }
+                }
+            }
+        }
+
+        // 2. Check Barangay Officials using ONLY first_name, middle_name, last_name, and LGU
+        $officialsLookup = [];
+        $offTable = null;
+        if (class_exists(BarangayOfficialProfile::class)) {
+            $t = (new BarangayOfficialProfile())->getTable();
+            if (Schema::hasTable($t)) {
+                $offTable = $t;
+            }
+        } elseif (Schema::hasTable('barangay_official_profiles')) {
+            $offTable = 'barangay_official_profiles';
+        }
+
+        $compactLastNames = collect($lastNames)
+            ->map(fn ($l) => $this->normKey($l))
+            ->filter(fn ($l) => $l !== '')
+            ->unique()
+            ->values()
+            ->all();
+
+        if ($offTable && !empty($compactLastNames)) {
+            $lguCol = null;
+            foreach (['city_municipality', 'municipality', 'lgu', 'city'] as $candCol) {
+                if (Schema::hasColumn($offTable, $candCol)) {
+                    $lguCol = $candCol;
                     break;
                 }
             }
-        }
 
-        $tupadExact = [];
-        $tupadSoft  = [];
+            $offCols = ['first_name', 'middle_name', 'last_name', 'position'];
+            if ($lguCol) $offCols[] = "{$lguCol} as lgu_val";
+            if (Schema::hasColumn($offTable, 'barangay')) $offCols[] = 'barangay';
 
-        if ($tupadTable && Schema::hasTable($tupadTable)) {
-            $tupadQuery = DB::table($tupadTable);
-            $dateCol = Schema::hasColumn($tupadTable, 'start_date')
-                ? 'start_date'
-                : (Schema::hasColumn($tupadTable, 'created_at') ? 'created_at' : null);
+            foreach (array_chunk($compactLastNames, 300) as $chunk) {
+                $placeholders = implode(',', array_fill(0, count($chunk), '?'));
+                $rows = DB::table($offTable)
+                    ->select($offCols)
+                    ->whereRaw("REPLACE(REPLACE(LOWER(TRIM(last_name)), ' ', ''), '-', '') IN ({$placeholders})", $chunk)
+                    ->get();
 
-            if ($dateCol) {
-                $tupadQuery->where($dateCol, '>=', $cutoffDate);
-            }
+                foreach ($rows as $off) {
+                    $f   = $this->normKey($off->first_name ?? '');
+                    $l   = $this->normKey($off->last_name ?? '');
+                    $lgu = $this->normLgu($off->lgu_val ?? '');
 
-            foreach ($tupadQuery->get() as $t) {
-                $f = strtolower(trim($t->first_name ?? ''));
-                $m = strtolower(trim($t->middle_name ?? ''));
-                $l = strtolower(trim($t->last_name ?? ''));
-                if ($f && $l) {
-                    $tupadExact["{$f}|{$m}|{$l}"] = $t;
-                    $tupadSoft["{$f}|{$l}"]       = $t;
+                    if ($f !== '' && $l !== '') {
+                        $officialsLookup["{$f}|{$l}"][] = [
+                            'm'       => $this->normKey($off->middle_name ?? ''),
+                            'lgu'     => $lgu,
+                            'lgu_raw' => $off->lgu_val ?? '',
+                            'brgy'    => $off->barangay ?? '',
+                            'pos'     => $off->position ?? 'Barangay Official',
+                        ];
+                    }
                 }
             }
         }
 
-        $officialsTable = null;
-        if (class_exists(\App\Models\BarangayOfficial::class)) {
-            $officialsTable = (new \App\Models\BarangayOfficial())->getTable();
-        } elseif (Schema::hasTable('barangay_officials')) {
-            $officialsTable = 'barangay_officials';
-        }
-
-        $officialExact = [];
-        $officialSoft  = [];
-
-        if ($officialsTable && Schema::hasTable($officialsTable)) {
-            $officialsQuery = DB::table($officialsTable);
-            if (!empty($project->province) && Schema::hasColumn($officialsTable, 'province')) {
-                $officialsQuery->whereRaw('LOWER(province) = ?', [strtolower(trim($project->province))]);
-            }
-
-            foreach ($officialsQuery->get() as $o) {
-                $f = strtolower(trim($o->first_name ?? ''));
-                $m = strtolower(trim($o->middle_name ?? ''));
-                $l = strtolower(trim($o->last_name ?? ''));
-                if ($f && $l) {
-                    $officialExact["{$f}|{$m}|{$l}"] = $o;
-                    $officialSoft["{$f}|{$l}"]       = $o;
-                }
-            }
-        }
-
+        // 3. Evaluate each beneficiary in O(1)
         $tupadDupes = [];
         $officials  = [];
         $flaggedMap = [];
 
         foreach ($beneficiaries as $b) {
-            $f = strtolower(trim($b->first_name ?? ''));
-            $m = strtolower(trim($b->middle_name ?? ''));
-            $l = strtolower(trim($b->last_name ?? ''));
+            $fClean   = $this->normName($b->first_name ?? '');
+            $mClean   = $this->normName($b->middle_name ?? '');
+            $lClean   = $this->normName($b->last_name ?? '');
+            $extClean = $this->normName($b->extension_name ?? '');
+            $bday     = $this->normDate($b->birthdate ?? null);
 
-            $exactKey = "{$f}|{$m}|{$l}";
-            $softKey  = "{$f}|{$l}";
-            $fullName = trim("{$b->first_name} {$b->middle_name} {$b->last_name} {$b->extension_name}");
-            $flags    = [];
-
-            if (isset($tupadExact[$exactKey])) {
-                $hit = $tupadExact[$exactKey];
-                $dateStr = $hit->start_date ?? ($hit->created_at ?? 'past year');
-                $reason = "Availed TUPAD on {$dateStr} (Exact Match)";
-                $tupadDupes[] = [
-                    'id'        => $b->id,
-                    'full_name' => $fullName,
-                    'barangay'  => $b->barangay,
-                    'reason'    => $reason,
-                ];
-                $flags[] = $reason;
-            } elseif (isset($tupadSoft[$softKey])) {
-                $hit = $tupadSoft[$softKey];
-                $dateStr = $hit->start_date ?? ($hit->created_at ?? 'past year');
-                $reason = "Possible 1-Yr TUPAD Match on {$dateStr} (Middle Name Differs)";
-                $tupadDupes[] = [
-                    'id'        => $b->id,
-                    'full_name' => $fullName,
-                    'barangay'  => $b->barangay,
-                    'reason'    => $reason,
-                ];
-                $flags[] = $reason;
+            if ($fClean === '' || $lClean === '') {
+                continue;
             }
 
-            if (isset($officialExact[$exactKey])) {
-                $hit = $officialExact[$exactKey];
-                $pos = $hit->position ?? 'Official';
-                $brgy = $hit->barangay ?? '';
-                $mun = $hit->city_municipality ?? '';
-                $reason = "Barangay Official: {$pos} ({$brgy}, {$mun})";
-                $officials[] = [
-                    'id'        => $b->id,
-                    'full_name' => $fullName,
-                    'barangay'  => $b->barangay,
-                    'reason'    => $reason,
-                ];
-                $flags[] = $reason;
-            } elseif (isset($officialSoft[$softKey])) {
-                $hit = $officialSoft[$softKey];
-                $pos = $hit->position ?? 'Official';
-                $brgy = $hit->barangay ?? '';
-                $reason = "Possible Brgy. Official: {$pos} ({$brgy}, Middle Name Differs)";
-                $officials[] = [
-                    'id'        => $b->id,
-                    'full_name' => $fullName,
-                    'barangay'  => $b->barangay,
-                    'reason'    => $reason,
-                ];
-                $flags[] = $reason;
+            $lookupKey = "{$fClean}|{$lClean}";
+            $fullName  = trim("{$b->first_name} {$b->middle_name} {$b->last_name} {$b->extension_name}");
+            $flags     = [];
+
+            // CHECK 1: 1-Year TUPAD Availment (Master DB + Other Projects)
+            if (isset($tupadLookup[$lookupKey])) {
+                $matchType  = null;
+                $matchedHit = null;
+
+                foreach ($tupadLookup[$lookupKey] as $t) {
+                    $extMatch     = ($t['ext'] === $extClean);
+                    $bdayMatch    = ($bday !== '' && $t['bday'] !== '' && $bday === $t['bday']);
+                    $midExact     = ($mClean !== '' && $t['m'] !== '' && $mClean === $t['m']);
+                    $midBothEmpty = ($mClean === '' && $t['m'] === '');
+
+                    if (($midExact || $midBothEmpty) && $extMatch && ($bdayMatch || $t['bday'] === '' || $bday === '')) {
+                        $matchType  = 'HARD MATCH';
+                        $matchedHit = $t;
+                        break;
+                    }
+
+                    if ($bdayMatch || !$matchedHit) {
+                        $matchType  = 'SOFT MATCH';
+                        $matchedHit = $t;
+                    }
+                }
+
+                if ($matchedHit) {
+                    $dateStr = $matchedHit['date'] ?: 'within 1 year';
+                    $src     = $matchedHit['source'] ?? 'TUPAD DB';
+                    $reason  = "[{$matchType}] Availed TUPAD on {$dateStr} ({$src})";
+                    $tupadDupes[] = [
+                        'id'         => $b->id,
+                        'full_name'  => $fullName,
+                        'barangay'   => $b->barangay,
+                        'match_type' => $matchType,
+                        'reason'     => $reason,
+                    ];
+                    $flags[] = $reason;
+                }
+            }
+
+            // CHECK 2: Barangay Officials (ONLY first_name, middle_name, last_name, and LGU)
+            $offLookupKey = $this->normKey($b->first_name ?? '') . '|' . $this->normKey($b->last_name ?? '');
+            $offMidClean  = $this->normKey($b->middle_name ?? '');
+            $benLgu       = $this->normLgu($b->city_municipality ?: $project->location);
+
+            if (isset($officialsLookup[$offLookupKey])) {
+                $hardHit = null;
+                $softHit = null;
+
+                foreach ($officialsLookup[$offLookupKey] as $off) {
+                    // Require LGU match (if LGU data exists on both sides)
+                    $lguMatches = ($benLgu === '' || $off['lgu'] === '' || $benLgu === $off['lgu']);
+                    if (!$lguMatches) {
+                        continue;
+                    }
+
+                    if ($offMidClean !== '' && $off['m'] !== '' && $offMidClean === $off['m']) {
+                        // First + Middle + Last + LGU match => HARD MATCH
+                        $hardHit = $off;
+                        break;
+                    } elseif ($offMidClean === '' || $off['m'] === '') {
+                        // First + Last + LGU match, no middle name => SOFT MATCH
+                        $softHit = $off;
+                    }
+                }
+
+                $hit = $hardHit ?: $softHit;
+                if ($hit) {
+                    $matchType = $hardHit ? 'HARD MATCH' : 'SOFT MATCH';
+                    $loc       = trim(implode(', ', array_filter([$hit['brgy'], $hit['lgu_raw']])));
+                    $reason    = "[{$matchType}] {$hit['pos']}" . ($loc ? " ({$loc})" : '');
+
+                    $officials[] = [
+                        'id'         => $b->id,
+                        'full_name'  => $fullName,
+                        'barangay'   => $b->barangay,
+                        'match_type' => $matchType,
+                        'reason'     => $reason,
+                    ];
+                    $flags[] = $reason;
+                }
             }
 
             if (!empty($flags)) {
@@ -571,41 +769,63 @@ class TupadProjectController extends Controller
 
         $flaggedCount = count($flaggedMap);
 
-        return response()->json([
-            'total_checked' => $beneficiaries->count(),
-            'flagged_count' => $flaggedCount,
-            'clean_count'   => $beneficiaries->count() - $flaggedCount,
-            'tupad_dupes'   => $tupadDupes,
-            'officials'     => $officials,
-            'flagged_map'   => (object) $flaggedMap,
-        ]);
+        return [
+            'total_checked'  => $beneficiaries->count(),
+            'flagged_count'  => $flaggedCount,
+            'clean_count'    => $beneficiaries->count() - $flaggedCount,
+            'reference_date' => $now->format('Y-m-d'),
+            'cutoff_date'    => $oneYearCutoffDate,
+            'tupad_dupes'    => $tupadDupes,
+            'officials'      => $officials,
+            'flagged_map'    => (object) $flaggedMap,
+        ];
+    }
+
+    private function normName(?string $val): string
+    {
+        return strtolower(trim(preg_replace('/\s+/', ' ', (string) $val)));
+    }
+
+    private function normKey(?string $val): string
+    {
+        return preg_replace('/[^a-z0-9]/', '', strtolower((string) $val));
+    }
+
+    private function normLgu(?string $val): string
+    {
+        $s = strtolower(trim((string) $val));
+        $s = preg_replace('/\b(city of|municipality of|city|municipality)\b/i', '', $s);
+        return preg_replace('/[^a-z0-9]/', '', $s);
+    }
+
+    private function normDate($val): string
+    {
+        if (empty($val)) {
+            return '';
+        }
+        try {
+            return Carbon::parse((string) $val)->format('Y-m-d');
+        } catch (\Throwable $e) {
+            return '';
+        }
     }
 
     // =========================================================================
-    // PUBLIC SECRET-KEY ENDPOINTS (OUTSIDER / FIELD OFFICE ENCODING WITHOUT LOGIN)
+    // PUBLIC SECRET-KEY ENDPOINTS
     // =========================================================================
 
     public function verifySecretKey(Request $request)
     {
-        $request->validate([
-            'secret_key' => 'required|string',
-        ]);
+        $request->validate(['secret_key' => 'required|string']);
 
         $key = strtoupper(trim($request->secret_key));
-        $project = DB::table('tupad_projects')
-            ->where('secret_key', $key)
-            ->first();
+        $project = DB::table('tupad_projects')->where('secret_key', $key)->first();
 
         if (!$project) {
-            return response()->json([
-                'message' => 'Invalid Secret Key. Please check the code provided by your DOLE Field Office.'
-            ], 404);
+            return response()->json(['message' => 'Invalid Secret Key.'], 404);
         }
-
         if (!$project->allow_public_encoding) {
-            return response()->json([
-                'message' => 'Public encoding for this project has been locked by the administrator.'
-            ], 403);
+            return response()->json(['message' => 'Public encoding for this project has been locked.'], 403);
         }
 
         $beneficiaries = DB::table('project_beneficiaries')
@@ -678,10 +898,7 @@ class TupadProjectController extends Controller
             return response()->json(['message' => 'Beneficiary record not found.'], 404);
         }
 
-        return response()->json([
-            'success' => true,
-            'message' => 'Beneficiary deleted.',
-        ]);
+        return response()->json(['success' => true, 'message' => 'Beneficiary deleted.']);
     }
 
     // =========================================================================
@@ -749,10 +966,7 @@ class TupadProjectController extends Controller
             ->where('id', $beneficiaryId)
             ->update(array_merge($data, ['updated_at' => now()]));
 
-        return response()->json([
-            'success' => true,
-            'message' => 'Beneficiary updated successfully.',
-        ]);
+        return response()->json(['success' => true, 'message' => 'Beneficiary updated successfully.']);
     }
 
     private function validateBeneficiaryPayload(Request $request, object $project): array
@@ -908,6 +1122,14 @@ class TupadProjectController extends Controller
                 'certified_name'  => 'SHIRLEY ANN B. NEBRIJA',
                 'certified_desig' => 'Sr. LEO/NLFO Caretaker',
             ],
+            'payroll' => [
+                'certified_name'  => 'EMMANUEL Y. DE LA CRUZ, PME - MME',
+                'certified_desig' => 'CHIEF LEO/Head - NLFO',
+                'approved_name'   => 'ATTY. DAX B. VILLARUEL',
+                'approved_desig'  => 'Regional Director',
+                'cashier_name'    => 'WAYNE LUISITO C. VELASCO',
+                'cashier_desig'   => 'LEO III/Cashier Designate',
+            ],
         ];
 
         $savedSig = is_string($project->signatories ?? null)
@@ -919,6 +1141,7 @@ class TupadProjectController extends Controller
             'gsis'         => array_merge($defaultSignatories['gsis'], $savedSig['gsis'] ?? []),
             'cos'          => array_merge($defaultSignatories['cos'], $savedSig['cos'] ?? []),
             'work_program' => array_merge($defaultSignatories['work_program'], $savedSig['work_program'] ?? []),
+            'payroll'      => array_merge($defaultSignatories['payroll'], $savedSig['payroll'] ?? []),
         ];
 
         return $arr;
