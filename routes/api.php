@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BarangayOfficialController;
+use App\Http\Controllers\Api\FormScanController;
 use App\Http\Controllers\Api\ScannerController;
 use App\Http\Controllers\Api\TupadBeneficiaryController;
 use App\Http\Controllers\Api\PpeInventoryController;
@@ -66,25 +67,35 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::put('/{id}', [TupadProjectController::class, 'update']);
         Route::delete('/{id}', [TupadProjectController::class, 'destroy']);
 
-        // Update Editable Document Signatories (Appraisal, GSIS, COS, Work Program)
+        // Editable document signatories
         Route::put('/{id}/signatories', [TupadProjectController::class, 'updateSignatories']);
 
         // Project Beneficiary CRUD
         Route::post('/{id}/beneficiaries', [TupadProjectController::class, 'storeBeneficiary']);
         Route::put('/{id}/beneficiaries/{beneficiaryId}', [TupadProjectController::class, 'updateBeneficiary']);
         Route::delete('/{id}/beneficiaries/{beneficiaryId}', [TupadProjectController::class, 'destroyBeneficiary']);
+        Route::post('/{id}/beneficiaries/bulk-delete', [TupadProjectController::class, 'bulkDestroyBeneficiaries']);
+
+        // Existing synchronous walk-in scanner and approved-record saver.
+        // Keep these routes because the review/save flow still uses bulkStore.
+        Route::post('/{id}/scan-forms', [FormScanController::class, 'scan'])->middleware('throttle:60,1');
+        Route::post('/{id}/beneficiaries/bulk-store', [FormScanController::class, 'bulkStore']);
+
+        // NEW: queued bulk walk-in form scanner.
+        // These endpoints create a scan session, upload page batches,
+        // dispatch background OCR jobs, report progress, cancel, and clean up.
+        Route::post('/{projectId}/scan-forms/batches', [FormScanController::class, 'createBulkScanBatch']);
+        Route::post('/{projectId}/scan-forms/batches/{batchId}/pages', [FormScanController::class, 'uploadBulkScanPage']);
+        Route::post('/{projectId}/scan-forms/batches/{batchId}/complete', [FormScanController::class, 'completeBulkScanUpload']);
+        Route::get('/{projectId}/scan-forms/batches/{batchId}', [FormScanController::class, 'bulkScanStatus']);
+        Route::post('/{projectId}/scan-forms/batches/{batchId}/cancel', [FormScanController::class, 'cancelBulkScan']);
+        Route::delete('/{projectId}/scan-forms/batches/{batchId}', [FormScanController::class, 'deleteBulkScanBatch']);
 
         // Import LOB Excel & Check 1-Year TUPAD + Barangay Officials
         Route::post('/{id}/import-lob', [TupadProjectController::class, 'importLob']);
         Route::post('/{id}/check-eligibility', [TupadProjectController::class, 'checkEligibility']);
 
-        // Document Exports (LOB.xlsx, COS.docx, GSIS.xlsx, Appraisal.docx, workprogram.xlsx)
-        Route::get('/{id}/export/lob', [ProjectExportController::class, 'exportLob']);
-        Route::get('/{id}/export/cos', [ProjectExportController::class, 'exportCos']);
-        Route::get('/{id}/export/gsis', [ProjectExportController::class, 'exportGsis']);
-        Route::get('/{id}/export/appraisal', [ProjectExportController::class, 'exportAppraisal']);
-        Route::get('/{id}/export/work-program', [ProjectExportController::class, 'exportWorkProgram']);
-        // Document Exports (LOB, COS, GSIS, Appraisal, Work Program, Payroll)
+        // Document Exports
         Route::get('/{id}/export/lob', [ProjectExportController::class, 'exportLob']);
         Route::get('/{id}/export/cos', [ProjectExportController::class, 'exportCos']);
         Route::get('/{id}/export/gsis', [ProjectExportController::class, 'exportGsis']);
