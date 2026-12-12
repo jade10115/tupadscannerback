@@ -10,6 +10,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Carbon\Carbon;
+use Illuminate\Validation\ValidationException;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
 
@@ -35,8 +36,9 @@ class TupadProjectController extends Controller
             'project_name'            => 'required|string|max:255',
             'nature_of_work'          => 'required|array|min:1',
             'nature_of_work.*'        => 'required|string|max:255',
-            'location'                => 'required|string|max:255',
-            'province'                => 'required|string|max:120',
+            'location_scope'          => 'nullable|in:lgu,province,region',
+            'location'                => 'nullable|string|max:255',
+            'province'                => 'nullable|string|max:120',
             'district'                => 'nullable|string|max:50',
             'division'                => 'required|string|max:50',
             'target_beneficiaries'    => 'required|integer|min:1|max:50000',
@@ -60,6 +62,8 @@ class TupadProjectController extends Controller
             'approved_by_designation' => 'nullable|string|max:150',
         ]);
 
+        $loc = $this->resolveLocation($validated);
+
         $secretKey = !empty($validated['secret_key'])
             ? strtoupper(trim($validated['secret_key']))
             : strtoupper($validated['division'] . '-' . date('Y') . '-' . Str::random(6));
@@ -67,9 +71,10 @@ class TupadProjectController extends Controller
         $id = DB::table('tupad_projects')->insertGetId([
             'project_name'            => $validated['project_name'],
             'nature_of_work'          => json_encode(array_values($validated['nature_of_work'])),
-            'location'                => $validated['location'],
-            'province'                => strtoupper($validated['province']),
-            'district'                => strtoupper($validated['district'] ?? ''),
+            'location_scope'          => $loc['location_scope'],
+            'location'                => $loc['location'],
+            'province'                => $loc['province'],
+            'district'                => $loc['district'],
             'division'                => $validated['division'],
             'target_beneficiaries'    => (int) $validated['target_beneficiaries'],
             'secret_key'              => $secretKey,
@@ -135,8 +140,9 @@ class TupadProjectController extends Controller
             'project_name'            => 'required|string|max:255',
             'nature_of_work'          => 'required|array|min:1',
             'nature_of_work.*'        => 'required|string|max:255',
-            'location'                => 'required|string|max:255',
-            'province'                => 'required|string|max:120',
+            'location_scope'          => 'nullable|in:lgu,province,region',
+            'location'                => 'nullable|string|max:255',
+            'province'                => 'nullable|string|max:120',
             'district'                => 'nullable|string|max:50',
             'division'                => 'required|string|max:50',
             'target_beneficiaries'    => 'required|integer|min:1|max:50000',
@@ -160,12 +166,15 @@ class TupadProjectController extends Controller
             'approved_by_designation' => 'nullable|string|max:150',
         ]);
 
+        $loc = $this->resolveLocation($validated);
+
         DB::table('tupad_projects')->where('id', $id)->update([
             'project_name'            => $validated['project_name'],
             'nature_of_work'          => json_encode(array_values($validated['nature_of_work'])),
-            'location'                => $validated['location'],
-            'province'                => strtoupper($validated['province']),
-            'district'                => strtoupper($validated['district'] ?? ''),
+            'location_scope'          => $loc['location_scope'],
+            'location'                => $loc['location'],
+            'province'                => $loc['province'],
+            'district'                => $loc['district'],
             'division'                => $validated['division'],
             'target_beneficiaries'    => (int) $validated['target_beneficiaries'],
             'secret_key'              => strtoupper(trim($validated['secret_key'])),
@@ -196,6 +205,43 @@ class TupadProjectController extends Controller
             'message' => 'Project updated successfully.',
             'project' => $this->attachProjectMetrics($updated),
         ]);
+    }
+
+    /**
+     * Where may this project's beneficiaries live?
+     *   lgu      one municipality/city (location + province + district required)
+     *   province any LGU inside one province (province required)
+     *   region   any LGU in Region VIII
+     */
+    private function resolveLocation(array $v): array
+    {
+        $scope    = $v['location_scope'] ?? 'lgu';
+        $location = trim((string) ($v['location'] ?? ''));
+        $province = trim((string) ($v['province'] ?? ''));
+
+        $errors = [];
+        if ($scope === 'lgu' && $location === '') {
+            $errors['location'] = ['Municipality is required for a single-LGU project.'];
+        }
+        if ($scope !== 'region' && $province === '') {
+            $errors['province'] = ['Province is required.'];
+        }
+        if ($errors) {
+            throw ValidationException::withMessages($errors);
+        }
+
+        return [
+            'location_scope' => $scope,
+            'location'       => $scope === 'lgu' ? $location : 'ALL LGUS',
+            'province'       => $scope === 'region' ? 'REGION VIII' : strtoupper($province),
+            'district'       => $scope === 'lgu' ? strtoupper(trim((string) ($v['district'] ?? ''))) : '',
+        ];
+    }
+
+    private function scopeOf(object $project): string
+    {
+        $s = strtolower((string) ($project->location_scope ?? 'lgu'));
+        return in_array($s, ['lgu', 'province', 'region'], true) ? $s : 'lgu';
     }
 
     public function updateSignatories(Request $request, $id)
@@ -340,6 +386,10 @@ class TupadProjectController extends Controller
         $defaultWage = (float) $project->days * (float) $project->daily_wage;
         $defaultPpe  = (float) $project->ppe_rate;
         $encoder     = $request->user()?->name ?? 'DOLE Staff (Excel Import)';
+        $scope       = $this->scopeOf($project);
+        $defCity     = $scope === 'lgu' ? strtoupper($project->location) : '';
+        $defProv     = $scope === 'region' ? '' : strtoupper($project->province);
+        $defDist     = $scope === 'lgu' ? strtoupper($project->district ?? '') : '';
 
         $toInsert     = [];
         $skippedDupes = 0;
@@ -399,9 +449,9 @@ class TupadProjectController extends Controller
                 'birthdate'                  => $birthdate,
                 'age'                        => $age,
                 'barangay'                   => strtoupper(trim((string) $sheet->getCell("G{$r}")->getValue())) ?: 'VARIOUS',
-                'city_municipality'          => strtoupper(trim((string) $sheet->getCell("H{$r}")->getValue())) ?: strtoupper($project->location),
-                'province'                   => strtoupper(trim((string) $sheet->getCell("I{$r}")->getValue())) ?: strtoupper($project->province),
-                'district'                   => strtoupper(trim((string) $sheet->getCell("J{$r}")->getValue())) ?: strtoupper($project->district ?? ''),
+                'city_municipality'          => strtoupper(trim((string) $sheet->getCell("H{$r}")->getValue())) ?: $defCity,
+                'province'                   => strtoupper(trim((string) $sheet->getCell("I{$r}")->getValue())) ?: $defProv,
+                'district'                   => strtoupper(trim((string) $sheet->getCell("J{$r}")->getValue())) ?: $defDist,
                 'id_type'                    => strtoupper(trim((string) $sheet->getCell("K{$r}")->getValue())) ?: 'NATIONAL ID',
                 'id_number'                  => strtoupper(trim((string) $sheet->getCell("L{$r}")->getValue())),
                 'contact_number'             => trim((string) $sheet->getCell("M{$r}")->getValue()),

@@ -105,7 +105,7 @@ class FormScanController extends Controller
 
         if (!$key) {
             throw new \RuntimeException(
-                'The AI reader is not configured: set GEMINI_API_KEY (or ANTHROPIC_API_KEY) in .env, or use manual entry.',
+                'The AI reader is not configured: set GEMINI_API_KEY (in .env locally, or under Environment on Render), or use manual entry.',
                 500
             );
         }
@@ -207,7 +207,7 @@ class FormScanController extends Controller
     {
         $promptText = "Read every page shown, one entry per page, in page order.\n"
             . "Context only (do NOT fill in anything that is not actually written on the form): "
-            . "this project is located in {$project->location}, {$project->province}.\n\n"
+            . $this->projectContext($project) . "\n\n"
             . $this->jsonShapePrompt();
 
         $parts = [];
@@ -392,7 +392,7 @@ class FormScanController extends Controller
                         'type' => 'text',
                         'text' => "Read every page of the attached file and call record_forms with one entry per page, in page order.\n"
                             . "Context only (do NOT fill in anything that is not actually written on the form): "
-                            . "this project is located in {$project->location}, {$project->province}.",
+                            . $this->projectContext($project),
                     ],
                 ],
             ]],
@@ -473,9 +473,11 @@ class FormScanController extends Controller
                     $rec[$k] = mb_strtoupper(trim((string) ($rec[$k] ?? '')));
                 }
             }
-            if ($rec['city_municipality'] === '') $rec['city_municipality'] = mb_strtoupper($project->location);
-            if ($rec['province'] === '')          $rec['province']          = mb_strtoupper($project->province);
-            if ($rec['district'] === '')          $rec['district']          = mb_strtoupper($project->district ?? '');
+            // Only fill from the project when the project is tied to that level.
+            $scope = $this->scopeOf($project);
+            if ($rec['city_municipality'] === '' && $scope === 'lgu')    $rec['city_municipality'] = mb_strtoupper($project->location);
+            if ($rec['province'] === ''          && $scope !== 'region') $rec['province']          = mb_strtoupper($project->province);
+            if ($rec['district'] === ''          && $scope === 'lgu')    $rec['district']          = mb_strtoupper($project->district ?? '');
 
             $v = Validator::make($rec, $this->recordRules());
             if ($v->fails()) {
@@ -1013,7 +1015,32 @@ class FormScanController extends Controller
         $d['avg_monthly_income'] = is_numeric($income) ? (string) (float) $income : '';
 
         // ---- Address ----
-        [$brgy, $brgyNote] = $this->snapBarangay(mb_strtoupper($str('barangay')), $known);
+        $scope = $this->scopeOf($project);
+
+        $city = mb_strtoupper($str('city_municipality'));
+        if ($scope === 'lgu') {
+            if ($city === '') {
+                $city = mb_strtoupper($project->location);
+            } else {
+                $a = $this->lguKey($city);
+                $b = $this->lguKey($project->location);
+                if ($a !== $b) {
+                    if ($this->ratio($a, $b) >= 0.8) {
+                        $add('city_municipality', 'warn', "Read as “{$city}”, corrected to project location “{$project->location}”.");
+                        $city = mb_strtoupper($project->location);
+                    } else {
+                        $add('city_municipality', 'warn', "Differs from the project location ({$project->location}). Confirm the beneficiary lives in this LGU.");
+                    }
+                }
+            }
+        } elseif ($city === '') {
+            $add('city_municipality', 'error', 'City / municipality is required (this project accepts walk-ins from any LGU).');
+        }
+        $d['city_municipality'] = $city;
+
+        // Barangay list: the project LGU, or the LGU written on this form.
+        $brgyList = $scope === 'lgu' ? $known : $this->knownBarangays($project, $city);
+        [$brgy, $brgyNote] = $this->snapBarangay(mb_strtoupper($str('barangay')), $brgyList);
         $d['barangay'] = $brgy;
         if ($brgy === '') {
             $add('barangay', 'error', 'Barangay is required.');
@@ -1021,24 +1048,18 @@ class FormScanController extends Controller
             $add('barangay', 'warn', $brgyNote);
         }
 
-        $city = mb_strtoupper($str('city_municipality'));
-        if ($city === '') {
-            $city = mb_strtoupper($project->location);
+        $prov = mb_strtoupper($str('province'));
+        if ($scope === 'region') {
+            if ($prov === '') $add('province', 'error', 'Province is required (this project accepts walk-ins from any province in Region VIII).');
         } else {
-            $a = $this->lguKey($city);
-            $b = $this->lguKey($project->location);
-            if ($a !== $b) {
-                if ($this->ratio($a, $b) >= 0.8) {
-                    $add('city_municipality', 'warn', "Read as “{$city}”, corrected to project location “{$project->location}”.");
-                    $city = mb_strtoupper($project->location);
-                } else {
-                    $add('city_municipality', 'warn', "Differs from the project location ({$project->location}). Confirm the beneficiary lives in this LGU.");
-                }
+            if ($prov === '') {
+                $prov = mb_strtoupper($project->province);
+            } elseif ($scope === 'province' && $this->ratio($this->key($prov), $this->key($project->province)) < 0.8) {
+                $add('province', 'warn', "Outside the project province ({$project->province}). Confirm this beneficiary is allowed.");
             }
         }
-        $d['city_municipality'] = $city;
-        $d['province'] = mb_strtoupper($str('province')) ?: mb_strtoupper($project->province);
-        $d['district'] = mb_strtoupper($str('district')) ?: mb_strtoupper($project->district ?? '');
+        $d['province'] = $prov;
+        $d['district'] = mb_strtoupper($str('district')) ?: ($scope === 'lgu' ? mb_strtoupper($project->district ?? '') : '');
 
         // ---- ID ----
         $idType = mb_strtoupper(str_replace(['’', '`'], "'", $str('id_type')));
@@ -1178,17 +1199,33 @@ class FormScanController extends Controller
         return [$brgy, 'Not in the known barangay list for this LGU. Check the spelling.'];
     }
 
-    private function knownBarangays(object $project): array
+    /** @var array<string, array> */
+    private array $knownCache = [];
+
+    private function knownBarangays(object $project, ?string $city = null): array
     {
+        $cacheKey = $project->id . '|' . ($city === null ? '' : $this->lguKey($city));
+        if (isset($this->knownCache[$cacheKey])) {
+            return $this->knownCache[$cacheKey];
+        }
+
+        // $city = null means "the project LGU"; otherwise the LGU written on the form.
+        $lguName = $city === null ? $project->location : $city;
+        if ($city !== null && trim($city) === '') {
+            return $this->knownCache[$cacheKey] = [];
+        }
+
         $names = [];
 
         try {
-            $names = DB::table('project_beneficiaries')
-                ->where('tupad_project_id', $project->id)
-                ->whereNotNull('barangay')
-                ->distinct()
-                ->pluck('barangay')
-                ->all();
+            $q = DB::table('project_beneficiaries')
+                ->whereNotNull('barangay');
+            if ($city === null) {
+                $q->where('tupad_project_id', $project->id);
+            } else {
+                $q->whereRaw('LOWER(city_municipality) LIKE ?', ['%' . strtolower(trim($city)) . '%']);
+            }
+            $names = $q->distinct()->pluck('barangay')->all();
         } catch (\Throwable $e) {
             // ignore
         }
@@ -1206,7 +1243,7 @@ class FormScanController extends Controller
                     }
                     if ($lguCol) {
                         $rows = DB::table($table)
-                            ->where($lguCol, 'like', '%' . $project->location . '%')
+                            ->where($lguCol, 'like', '%' . $lguName . '%')
                             ->distinct()
                             ->pluck('barangay')
                             ->all();
@@ -1220,7 +1257,23 @@ class FormScanController extends Controller
 
         $names = array_map(fn ($n) => mb_strtoupper(trim((string) $n)), $names);
         $names = array_filter($names, fn ($n) => $n !== '' && $n !== 'VARIOUS');
-        return array_values(array_unique($names));
+        return $this->knownCache[$cacheKey] = array_values(array_unique($names));
+    }
+
+    /** lgu (default) | province | region */
+    private function scopeOf(object $project): string
+    {
+        $s = strtolower((string) ($project->location_scope ?? 'lgu'));
+        return in_array($s, ['lgu', 'province', 'region'], true) ? $s : 'lgu';
+    }
+
+    private function projectContext(object $project): string
+    {
+        return match ($this->scopeOf($project)) {
+            'province' => "this project covers any city/municipality in {$project->province} province, so the beneficiary's own address on the form is what counts.",
+            'region'   => "this project accepts walk-ins from any province in Region VIII (Eastern Visayas), so the beneficiary's own address on the form is what counts.",
+            default    => "this project is located in {$project->location}, {$project->province}.",
+        };
     }
 
     // =========================================================================
