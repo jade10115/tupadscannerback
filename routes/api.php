@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BarangayOfficialController;
+use App\Http\Controllers\Api\CalendarEventController;
 use App\Http\Controllers\Api\FormScanController;
 use App\Http\Controllers\Api\ScannerController;
 use App\Http\Controllers\Api\TupadBeneficiaryController;
@@ -36,6 +37,12 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/scan-officials', [ScannerController::class, 'scanBarangayOfficials']);
     Route::post('/scan-tupad-duplicates', [ScannerController::class, 'scanTupadDuplicates']);
     Route::post('/upload-tupad-beneficiaries', [ScannerController::class, 'importTupadBeneficiaries']);
+
+    // Calendar of Activities
+    Route::get('/calendar-events', [CalendarEventController::class, 'index']);
+    Route::post('/calendar-events', [CalendarEventController::class, 'store']);
+    Route::put('/calendar-events/{id}', [CalendarEventController::class, 'update']);
+    Route::delete('/calendar-events/{id}', [CalendarEventController::class, 'destroy']);
 
     // Barangay Officials Routes
     Route::get('/barangay-officials/provinces', [BarangayOfficialController::class, 'provinceSummary']);
