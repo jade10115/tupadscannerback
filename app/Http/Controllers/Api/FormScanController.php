@@ -1054,12 +1054,28 @@ class FormScanController extends Controller
         } else {
             if ($prov === '') {
                 $prov = mb_strtoupper($project->province);
-            } elseif ($scope === 'province' && $this->ratio($this->key($prov), $this->key($project->province)) < 0.8) {
+            } elseif (in_array($scope, ['province', 'district'], true) && $this->ratio($this->key($prov), $this->key($project->province)) < 0.8) {
                 $add('province', 'warn', "Outside the project province ({$project->province}). Confirm this beneficiary is allowed.");
             }
         }
         $d['province'] = $prov;
-        $d['district'] = mb_strtoupper($str('district')) ?: ($scope === 'lgu' ? mb_strtoupper($project->district ?? '') : '');
+
+        // District
+        $dist = $this->normDistrict($str('district'));
+        if ($scope === 'lgu') {
+            $dist = $dist ?: mb_strtoupper($project->district ?? '');
+        } elseif ($scope === 'district') {
+            $allowed = $this->allowedDistricts($project);
+            if ($dist === '' && count($allowed) === 1) {
+                $dist = $allowed[0];
+            }
+            if ($dist === '') {
+                $add('district', 'error', 'District is required (this project only covers ' . implode(' / ', $allowed) . ' district).');
+            } elseif (!in_array($dist, $allowed, true)) {
+                $add('district', 'warn', "District {$dist} is outside this project's district(s): " . implode(', ', $allowed) . '. Confirm before including.');
+            }
+        }
+        $d['district'] = $dist;
 
         // ---- ID ----
         $idType = mb_strtoupper(str_replace(['’', '`'], "'", $str('id_type')));
@@ -1260,16 +1276,47 @@ class FormScanController extends Controller
         return $this->knownCache[$cacheKey] = array_values(array_unique($names));
     }
 
-    /** lgu (default) | province | region */
+    /** "1st", "2ND", "second", "2" -> 2ND ; "lone district" -> LONE */
+    private function normDistrict(string $v): string
+    {
+        $v = mb_strtoupper(trim($v));
+        if ($v === '') {
+            return '';
+        }
+        if (preg_match('/^(\d)/', $v, $m)) {
+            $n = (int) $m[1];
+            $suffix = [1 => 'ST', 2 => 'ND', 3 => 'RD'][$n] ?? 'TH';
+            return $n . $suffix;
+        }
+        if (str_contains($v, 'LONE')) {
+            return 'LONE';
+        }
+        foreach (['FIRST' => '1ST', 'SECOND' => '2ND', 'THIRD' => '3RD', 'FOURTH' => '4TH', 'FIFTH' => '5TH'] as $word => $ord) {
+            if (str_contains($v, $word)) {
+                return $ord;
+            }
+        }
+        return $v;
+    }
+
+    /** Districts a "district" project covers, e.g. "2ND" or "1ST,2ND". */
+    private function allowedDistricts(object $project): array
+    {
+        $parts = array_map(fn ($x) => $this->normDistrict($x), explode(',', (string) ($project->district ?? '')));
+        return array_values(array_unique(array_filter($parts, fn ($x) => $x !== '')));
+    }
+
+    /** lgu (default) | district | province | region */
     private function scopeOf(object $project): string
     {
         $s = strtolower((string) ($project->location_scope ?? 'lgu'));
-        return in_array($s, ['lgu', 'province', 'region'], true) ? $s : 'lgu';
+        return in_array($s, ['lgu', 'district', 'province', 'region'], true) ? $s : 'lgu';
     }
 
     private function projectContext(object $project): string
     {
         return match ($this->scopeOf($project)) {
+            'district' => "this project covers any city/municipality in {$project->province} province, district(s) " . ($project->district ?? '') . ' only, so the beneficiary\'s own address on the form is what counts.',
             'province' => "this project covers any city/municipality in {$project->province} province, so the beneficiary's own address on the form is what counts.",
             'region'   => "this project accepts walk-ins from any province in Region VIII (Eastern Visayas), so the beneficiary's own address on the form is what counts.",
             default    => "this project is located in {$project->location}, {$project->province}.",

@@ -7,6 +7,8 @@ use Illuminate\Http\Request;
 use App\Models\BarangayOfficialProfile;
 use App\Models\TupadBeneficiaryProfile;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use PhpOffice\PhpSpreadsheet\Shared\Date;
 use OpenSpout\Reader\XLSX\Reader;
 use OpenSpout\Reader\XLSX\Options;
@@ -135,9 +137,11 @@ class ScannerController extends Controller
         $request->validate([
             'lob_file'   => 'required|file',
             'start_date' => 'required|date',
-            'province'   => 'nullable|string'
+            'province'   => 'nullable|string',
+            'division'   => 'nullable|string|max:20'
         ]);
 
+        $division = trim((string) $request->input('division', ''));
         $batchStartDate = Carbon::parse($request->start_date);
         $oneYearCutoff = $batchStartDate->copy()->subDays(365)->format('Y-m-d');
 
@@ -150,6 +154,23 @@ class ScannerController extends Controller
         foreach ($recentBeneficiaries as $b) {
             $key = strtolower(trim($b->first_name)) . '|' . strtolower(trim($b->last_name));
             $beneficiaryLookup[$key][] = $b;
+        }
+
+        // Beneficiaries already encoded in OTHER TUPAD projects within the 1-year window.
+        // Used to tell the user WHICH project number the person already belongs to.
+        $projectLookup = [];
+        if (Schema::hasTable('project_beneficiaries') && Schema::hasTable('tupad_projects')) {
+            $projRows = DB::table('project_beneficiaries as pb')
+                ->join('tupad_projects as tp', 'tp.id', '=', 'pb.tupad_project_id')
+                ->select('pb.first_name', 'pb.middle_name', 'pb.last_name', 'pb.extension_name', 'tp.id as project_id', 'tp.project_name')
+                ->where('pb.created_at', '>=', $oneYearCutoff)
+                ->get();
+
+            foreach ($projRows as $pr) {
+                $k = strtolower(trim($pr->first_name ?? '')) . '|' . strtolower(trim($pr->last_name ?? ''));
+                $projectLookup[$k][] = $pr;
+            }
+            unset($projRows);
         }
 
         $officialsQuery = BarangayOfficialProfile::select('first_name', 'middle_name', 'last_name', 'suffix', 'position');
@@ -221,7 +242,8 @@ class ScannerController extends Controller
                     'sex'         => $sex,
                     'age'         => $age,
                     'birthdate'   => $bDate,
-                    'start_date'  => $batchStartDate->format('Y-m-d')
+                    'start_date'  => $batchStartDate->format('Y-m-d'),
+                    'division'    => $division !== '' ? $division : null,
                 ];
 
                 if ($age >= 60) {
@@ -296,11 +318,39 @@ class ScannerController extends Controller
                     }
                 }
 
+                // CHECK 3: Already encoded in another TUPAD project (1-year window) -> show project number
+                if (isset($projectLookup[$lookupKey])) {
+                    $hit = null;
+
+                    foreach ($projectLookup[$lookupKey] as $pr) {
+                        $dbMiddle = strtolower(trim(preg_replace('/\s+/', ' ', $pr->middle_name ?? '')));
+                        $dbSuffix = strtolower(trim(preg_replace('/\s+/', ' ', $pr->extension_name ?? '')));
+                        $suffixMatch = ($dbSuffix === $sClean);
+
+                        if (!empty($mClean) && !empty($dbMiddle)) {
+                            if ($suffixMatch && ($dbMiddle === $mClean)) { $hit = $pr; break; }
+                        } elseif ($suffixMatch) {
+                            $hit = $pr;
+                            break;
+                        }
+                    }
+
+                    if ($hit) {
+                        $duplicates[] = array_merge($rowPayload, [
+                            'reason'       => "DUPLICATE AVAILMENT: Already in Project #{$hit->project_id} ({$hit->project_name}) within 1-year duration",
+                            'project_id'   => (int) $hit->project_id,
+                            'project_name' => $hit->project_name,
+                        ]);
+                        continue;
+                    }
+                }
+
                 $validRows[] = $rowPayload;
             }
         }
 
         $payload = [
+            'division'        => $division !== '' ? $division : null,
             'total_processed' => $totalProcessed,
             'female_count'    => $femaleCount,
             'senior_count'    => $seniorCount,
@@ -332,6 +382,8 @@ class ScannerController extends Controller
         $insertData = [];
         $now = now();
 
+        $hasDivision = Schema::hasColumn((new TupadBeneficiaryProfile())->getTable(), 'division');
+
         foreach ($request->beneficiaries as $b) {
             $insertData[] = [
                 'first_name'  => $b['first_name'],
@@ -344,7 +396,7 @@ class ScannerController extends Controller
                 'start_date'  => $b['start_date'],
                 'created_at'  => $now,
                 'updated_at'  => $now
-            ];
+            ] + ($hasDivision ? ['division' => $b['division'] ?? null] : []);
         }
 
         foreach (array_chunk($insertData, 500) as $chunk) {

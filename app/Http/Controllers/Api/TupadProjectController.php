@@ -36,7 +36,7 @@ class TupadProjectController extends Controller
             'project_name'            => 'required|string|max:255',
             'nature_of_work'          => 'required|array|min:1',
             'nature_of_work.*'        => 'required|string|max:255',
-            'location_scope'          => 'nullable|in:lgu,province,region',
+            'location_scope'          => 'nullable|in:lgu,district,province,region',
             'location'                => 'nullable|string|max:255',
             'province'                => 'nullable|string|max:120',
             'district'                => 'nullable|string|max:50',
@@ -140,7 +140,7 @@ class TupadProjectController extends Controller
             'project_name'            => 'required|string|max:255',
             'nature_of_work'          => 'required|array|min:1',
             'nature_of_work.*'        => 'required|string|max:255',
-            'location_scope'          => 'nullable|in:lgu,province,region',
+            'location_scope'          => 'nullable|in:lgu,district,province,region',
             'location'                => 'nullable|string|max:255',
             'province'                => 'nullable|string|max:120',
             'district'                => 'nullable|string|max:50',
@@ -210,6 +210,7 @@ class TupadProjectController extends Controller
     /**
      * Where may this project's beneficiaries live?
      *   lgu      one municipality/city (location + province + district required)
+     *   district any LGU inside one province, limited to chosen district(s) e.g. Samar 2nd
      *   province any LGU inside one province (province required)
      *   region   any LGU in Region VIII
      */
@@ -226,6 +227,19 @@ class TupadProjectController extends Controller
         if ($scope !== 'region' && $province === '') {
             $errors['province'] = ['Province is required.'];
         }
+
+        // district scope: normalise "2nd, 1ST" -> "1ST,2ND"
+        $districts = collect(explode(',', (string) ($v['district'] ?? '')))
+            ->map(fn ($d) => strtoupper(trim($d)))
+            ->filter()
+            ->unique()
+            ->sort()
+            ->values()
+            ->implode(',');
+        if ($scope === 'district' && $districts === '') {
+            $errors['district'] = ['Choose at least one district.'];
+        }
+
         if ($errors) {
             throw ValidationException::withMessages($errors);
         }
@@ -234,14 +248,16 @@ class TupadProjectController extends Controller
             'location_scope' => $scope,
             'location'       => $scope === 'lgu' ? $location : 'ALL LGUS',
             'province'       => $scope === 'region' ? 'REGION VIII' : strtoupper($province),
-            'district'       => $scope === 'lgu' ? strtoupper(trim((string) ($v['district'] ?? ''))) : '',
+            'district'       => $scope === 'lgu'
+                ? strtoupper(trim((string) ($v['district'] ?? '')))
+                : ($scope === 'district' ? $districts : ''),
         ];
     }
 
     private function scopeOf(object $project): string
     {
         $s = strtolower((string) ($project->location_scope ?? 'lgu'));
-        return in_array($s, ['lgu', 'province', 'region'], true) ? $s : 'lgu';
+        return in_array($s, ['lgu', 'district', 'province', 'region'], true) ? $s : 'lgu';
     }
 
     public function updateSignatories(Request $request, $id)
@@ -631,6 +647,7 @@ class TupadProjectController extends Controller
                         'pb.extension_name',
                         'pb.birthdate',
                         'pb.created_at',
+                        'tp.id as project_id',
                         'tp.project_name'
                     )
                     ->where('pb.tupad_project_id', '!=', $project->id)
@@ -647,7 +664,9 @@ class TupadProjectController extends Controller
                             'ext'    => $this->normName($row->extension_name ?? ''),
                             'bday'   => $this->normDate($row->birthdate ?? null),
                             'date'   => $this->normDate($row->created_at ?? null),
-                            'source' => "Project: {$row->project_name}",
+                            'source' => "Project #{$row->project_id}: {$row->project_name}",
+                            'project_id'   => (int) $row->project_id,
+                            'project_name' => $row->project_name,
                         ];
                     }
                 }
@@ -764,6 +783,8 @@ class TupadProjectController extends Controller
                         'barangay'   => $b->barangay,
                         'match_type' => $matchType,
                         'reason'     => $reason,
+                        'project_id'   => $matchedHit['project_id'] ?? null,
+                        'project_name' => $matchedHit['project_name'] ?? null,
                     ];
                     $flags[] = $reason;
                 }
