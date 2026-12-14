@@ -3,6 +3,8 @@
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BarangayOfficialController;
 use App\Http\Controllers\Api\CalendarEventController;
+use App\Http\Controllers\Api\CsmController;
+use App\Http\Controllers\Api\LandingContentController;
 use App\Http\Controllers\Api\FormScanController;
 use App\Http\Controllers\Api\ScannerController;
 use App\Http\Controllers\Api\TupadBeneficiaryController;
@@ -15,6 +17,14 @@ Route::post('/login', [AuthController::class, 'login'])->name('login');
 
 // PUBLIC READ-ONLY PPE INVENTORY
 Route::get('/public/ppe-inventory', [PpeInventoryController::class, 'index']);
+
+// PUBLIC LANDING PAGE CONTENT (news, programs, jobs, offices, org chart)
+Route::get('/public/landing', [LandingContentController::class, 'publicIndex']);
+
+// PUBLIC CLIENT SATISFACTION MEASUREMENT (walk-in clients, no login)
+Route::get('/public/csm/options', [CsmController::class, 'options']);
+Route::get('/public/csm/summary', [CsmController::class, 'publicSummary'])->middleware('throttle:60,1');
+Route::post('/public/csm', [CsmController::class, 'store'])->middleware('throttle:30,1');
 
 // PUBLIC SECRET-KEY PROJECT BENEFICIARY ENCODING (OUTSIDERS / FIELD OFFICE)
 Route::prefix('public/projects')->group(function () {
@@ -37,6 +47,19 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/scan-officials', [ScannerController::class, 'scanBarangayOfficials']);
     Route::post('/scan-tupad-duplicates', [ScannerController::class, 'scanTupadDuplicates']);
     Route::post('/upload-tupad-beneficiaries', [ScannerController::class, 'importTupadBeneficiaries']);
+
+    // Landing Page Editor (admin only - checked in the controller)
+    Route::get('/landing-contents', [LandingContentController::class, 'index']);
+    Route::post('/landing-contents', [LandingContentController::class, 'store']);
+    Route::put('/landing-contents/{id}', [LandingContentController::class, 'update']);
+    Route::patch('/landing-contents/{id}/toggle', [LandingContentController::class, 'toggle']);
+    Route::delete('/landing-contents/{id}', [LandingContentController::class, 'destroy']);
+
+    // CSM results (daily / weekly / monthly)
+    Route::get('/csm/summary', [CsmController::class, 'summary']);
+    Route::get('/csm/export', [CsmController::class, 'export']);
+    Route::get('/csm/responses/{id}', [CsmController::class, 'show']);
+    Route::delete('/csm/responses/{id}', [CsmController::class, 'destroy']);
 
     // Calendar of Activities
     Route::get('/calendar-events', [CalendarEventController::class, 'index']);
