@@ -3,6 +3,7 @@
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BarangayOfficialController;
 use App\Http\Controllers\Api\CalendarEventController;
+use App\Http\Controllers\Api\ChatbotController;
 use App\Http\Controllers\Api\CsmController;
 use App\Http\Controllers\Api\LandingContentController;
 use App\Http\Controllers\Api\FormScanController;
@@ -20,6 +21,8 @@ Route::get('/public/ppe-inventory', [PpeInventoryController::class, 'index']);
 
 // PUBLIC LANDING PAGE CONTENT (news, programs, jobs, offices, org chart)
 Route::get('/public/landing', [LandingContentController::class, 'publicIndex']);
+Route::post('/public/chat', [ChatbotController::class, 'ask'])->middleware('throttle:12,1');
+Route::get('/health', fn () => response()->json(['ok' => true]));
 
 // PUBLIC CLIENT SATISFACTION MEASUREMENT (walk-in clients, no login)
 Route::get('/public/csm/options', [CsmController::class, 'options']);
